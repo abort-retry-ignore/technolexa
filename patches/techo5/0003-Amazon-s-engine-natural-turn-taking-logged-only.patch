@@ -1,0 +1,505 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: technolexa <build@localhost>
+Date: Tue, 01 Dec 2026 06:36:34 +0000
+Subject: [PATCH 3/3] Amazon's engine: natural turn taking, logged only
+
+The firmware's Alexa model set (en-US ALEXA, nttfusionconfig/) also decides
+whether speech is meant for the device, for a follow-up without the wake
+word. It runs inside the same keyword decoder, switched on per decoder with
+PryonDecoder_SetNttConfiguration; results come through callbacks of their
+own (API read off the firmware's libwakewordserver_jni.so; modes and the
+result layout measured on an Echo Show 5, checkers, Fire OS 8149).
+
+pryon_ntt_android.go: off unless the state folder's pryon-ntt file holds a
+mode (1 conversation, 2 prompt, 3 visual attention, 4 listening; looked at
+every 2 s of audio, so it changes while running). Each result is logged with
+a summary of the engine's reasons (its equation's rules, spans rejected since
+the last accept, how much the voice sounded like Alexa's own, whether audio
+was playing) and kept whole in ntt/ (newest 300). Nothing acts on it.
+
+pryon_android.go: the backend applies the mode to each new decoder and takes
+turn-taking results in feed; a "_WAKEWORDFREE_" keyword result is never a
+wake.
+---
+ .../internal/feature/detect/pryon_android.go  |   6 +
+ .../feature/detect/pryon_ntt_android.go       | 433 ++++++++++++++++++
+ 2 files changed, 439 insertions(+)
+ create mode 100644 echod/internal/feature/detect/pryon_ntt_android.go
+
+diff --git a/echod/internal/feature/detect/pryon_android.go b/echod/internal/feature/detect/pryon_android.go
+index a446d2d..b180b97 100644
+--- a/echod/internal/feature/detect/pryon_android.go
++++ b/echod/internal/feature/detect/pryon_android.go
+@@ -73,6 +73,8 @@ static void on_log(int level, const char *tag, const char *msg) {
+ 
+ static void on_result(const char *decoder, pryon_result *r) {
+ 	if (!decoder || !r) return;
++	// turn taking's own word (pryon_ntt_android.go) is never a wake
++	if (r->keyword && !strcmp(r->keyword, "_WAKEWORDFREE_")) return;
+ 	pthread_mutex_lock(&queue_mu);
+ 	if (queued < PRYON_QUEUE) {
+ 		pryon_event *e = &queue[queued++];
+@@ -219,6 +221,8 @@ type pryonBackend struct {
+ 
+ 	aligning atomic.Bool            // one alignment at a time, learning included, as on the Echo (main.c align_busy)
+ 	adapts   map[uint64]*adaptState // the household's speaker adaptation, per feature space
++
++	ntt nttState // Amazon's turn taking, logged only (pryon_ntt_android.go)
+ }
+ 
+ type adaptState struct {
+@@ -278,6 +282,7 @@ func (b *pryonBackend) load(m wake.Model) error {
+ 	}
+ 	b.decs[m.ID] = d
+ 	b.byDec[decID] = m.ID
++	b.nttApply(m.ID, d)
+ 	slog.Info("wake word on Amazon's engine", "id", m.ID, "phrase", m.Phrase, "model", m.Path)
+ 	return nil
+ }
+@@ -354,6 +359,7 @@ func (b *pryonBackend) feed(frame []int16) (map[string]float64, bool) {
+ 			b.advance(id, d)
+ 		}
+ 	}
++	b.nttFeed()
+ 	return b.scores, true
+ }
+ 
+diff --git a/echod/internal/feature/detect/pryon_ntt_android.go b/echod/internal/feature/detect/pryon_ntt_android.go
+new file mode 100644
+index 0000000..ac64626
+--- /dev/null
++++ b/echod/internal/feature/detect/pryon_ntt_android.go
+@@ -0,0 +1,433 @@
++//go:build android && arm && cgo
++
++package detect
++
++// Amazon's natural turn taking (NTT), logged only: the part of the Echo's firmware engine that tells speech meant for
++// the device from other speech, for a follow-up without the wake word. It runs inside the ordinary keyword decoder of
++// a model set that has nttfusionconfig/ (the firmware's en-US Alexa does), switched on per decoder with
++// PryonDecoder_SetNttConfiguration; its results come through callbacks of their own. Nothing here acts on them: each is
++// logged with a summary of the engine's own reasons and kept whole in the state folder (ntt/, the newest nttKeep),
++// to learn what it accepts and rejects before anything is built on it.
++//
++// Off unless the file pryon-ntt in the state folder holds a mode (looked at every two seconds while audio comes, so
++// it can be changed while running): 1 conversation, 2 prompt (the answer to a question), 3 visual attention (needs a
++// camera: nothing on audio alone), 4 listening (is this speech meant for me), 0 or no file off.
++//
++// What is known of the API was read off the firmware's wake word service (libwakewordserver_jni.so) and measured on an
++// Echo Show 5 (checkers, Fire OS 8149) on 2026-12-01: the result is u64 begin @0, u64 end @8, i32 type @16, u32 metadata
++// size @20, its pointer @24, u64 detection @32, i32 mode @40 (32-bit ARM). The metadata is "JSON_GZ\0<length>\0" and
++// gzip'd JSON. The end-of-speech result's layout is unknown: its first bytes are logged raw.
++
++/*
++#cgo LDFLAGS: -ldl
++#include <dlfcn.h>
++#include <pthread.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++
++#define NTT_RAW 48
++#define NTT_META 8192
++#define NTT_QUEUE 8
++
++typedef struct {
++	char decoder[48];
++	int32_t eos;        // 1: end of speech; 0: a result
++	int32_t type, mode;
++	uint64_t begin, end, detection;
++	uint32_t meta_size; // as the library said
++	uint32_t meta_len;  // what meta holds: by the blob's own header where that says a little more, at most NTT_META
++	uint8_t raw[NTT_RAW];
++	uint8_t meta[NTT_META];
++} ntt_event;
++
++typedef void (*ntt_cb)(const char *, void *);
++
++static int (*p_ntt_mode)(const char *, int);
++static ntt_event ntt_queue[NTT_QUEUE];
++static int ntt_queued;
++static unsigned ntt_lost;
++static pthread_mutex_t ntt_mu = PTHREAD_MUTEX_INITIALIZER;
++
++static ntt_event *ntt_slot(const char *decoder, const void *p) {
++	if (ntt_queued == NTT_QUEUE) { ntt_lost++; return NULL; }
++	ntt_event *e = &ntt_queue[ntt_queued++];
++	memset(e, 0, sizeof *e - NTT_META);
++	snprintf(e->decoder, sizeof e->decoder, "%s", decoder);
++	memcpy(e->raw, p, NTT_RAW);
++	return e;
++}
++
++static void on_ntt(const char *decoder, void *p) {
++	const uint8_t *b = p;
++	const void *meta;
++	if (!decoder || !p) return;
++	pthread_mutex_lock(&ntt_mu);
++	ntt_event *e = ntt_slot(decoder, p);
++	if (e) {
++		memcpy(&e->begin, b + 0, 8);
++		memcpy(&e->end, b + 8, 8);
++		memcpy(&e->type, b + 16, 4);
++		memcpy(&e->meta_size, b + 20, 4);
++		memcpy(&meta, b + 24, sizeof meta);
++		memcpy(&e->detection, b + 32, 8);
++		memcpy(&e->mode, b + 40, 4);
++		if (meta && e->meta_size && e->meta_size < (1 << 20)) {
++			// "JSON_GZ\0<length>\0" and that many bytes of gzip: the size the library gives fell a few bytes short of
++			// the whole on the Show (2026-12-01: the stream cut off), so the header's length counts where it is at
++			// most 64 bytes more
++			const uint8_t *m = meta;
++			uint32_t n = e->meta_size, len = 0;
++			int i = 8;
++			if (n > 16 && !memcmp(m, "JSON_GZ\0", 8)) {
++				while (i < 16 && m[i] >= '0' && m[i] <= '9') len = len * 10 + (m[i++] - '0');
++				if (i > 8 && i < 16 && m[i] == 0 && i + 1 + len > n && i + 1 + len <= n + 64) n = i + 1 + len;
++			}
++			e->meta_len = n < NTT_META ? n : NTT_META;
++			memcpy(e->meta, meta, e->meta_len);
++		}
++	}
++	pthread_mutex_unlock(&ntt_mu);
++}
++
++static void on_ntt_eos(const char *decoder, void *p) {
++	if (!decoder || !p) return;
++	pthread_mutex_lock(&ntt_mu);
++	ntt_event *e = ntt_slot(decoder, p);
++	if (e) e->eos = 1;
++	pthread_mutex_unlock(&ntt_mu);
++}
++
++static const char *ntt_init(void) {
++	static const char *err;
++	static int done;
++	if (done) return err;
++	done = 1;
++	void *h = dlopen("/system/lib/libpryon.so", RTLD_NOW | RTLD_GLOBAL);
++	if (!h) return err = dlerror();
++	int (*set_result)(ntt_cb) = (int (*)(ntt_cb))dlsym(h, "PryonApi_SetNttResultCallback");
++	int (*set_eos)(ntt_cb) = (int (*)(ntt_cb))dlsym(h, "PryonApi_SetNttEndOfSpeechCallback");
++	*(void **)&p_ntt_mode = dlsym(h, "PryonDecoder_SetNttConfiguration");
++	if (!set_result || !set_eos || !p_ntt_mode) return err = "libpryon.so has no natural turn taking";
++	if (set_result(on_ntt) || set_eos(on_ntt_eos)) return err = "libpryon.so refused the turn-taking callbacks";
++	return NULL;
++}
++
++static int ntt_mode(const char *decoder, int mode) {
++	return p_ntt_mode ? p_ntt_mode(decoder, mode) : -1;
++}
++
++static int ntt_take(ntt_event *out, int max, unsigned *lost) {
++	pthread_mutex_lock(&ntt_mu);
++	int n = ntt_queued < max ? ntt_queued : max;
++	memcpy(out, ntt_queue, n * sizeof *out);
++	memmove(ntt_queue, ntt_queue + n, (ntt_queued - n) * sizeof *ntt_queue);
++	ntt_queued -= n;
++	*lost = ntt_lost;
++	ntt_lost = 0;
++	pthread_mutex_unlock(&ntt_mu);
++	return n;
++}
++*/
++import "C"
++
++import (
++	"bytes"
++	"compress/gzip"
++	"encoding/hex"
++	"encoding/json"
++	"fmt"
++	"io"
++	"log/slog"
++	"os"
++	"path/filepath"
++	"sort"
++	"strconv"
++	"strings"
++	"sync"
++	"time"
++	"unsafe"
++
++	"github.com/HuskerMinion/techo5/echod/internal/layout"
++)
++
++const (
++	nttFile  = "pryon-ntt"   // in the state folder: the mode, 0..4; none or 0 off
++	nttDir   = "ntt"         // in the state folder: each result's details, the newest nttKeep
++	nttKeep  = 300
++	nttLook  = 2 * pryonRate // how often (in audio) the file is looked at
++	nttMaxOn = 4
++)
++
++var nttModes = []string{"off", "conversation", "prompt", "visual attention", "listening"}
++
++func nttModeName(m int) string {
++	if m >= 0 && m < len(nttModes) {
++		return nttModes[m]
++	}
++	return strconv.Itoa(m)
++}
++
++// nttState is the backend's turn taking: the mode its decoders have, and where the file stood when last read.
++type nttState struct {
++	mode    int
++	lookAt  uint64 // the backend's count at which the file is looked at next
++	stamp   string // the file's size and time when last read
++	broken  bool   // the library has none: said once, never tried again
++	events  [nttQueue]C.ntt_event
++	started sync.Once
++	out     chan nttEvent
++}
++
++const nttQueue = 8 // the C queue's length (NTT_QUEUE)
++
++// nttEvent is one result, taken off the audio path to be logged and kept.
++type nttEvent struct {
++	id                           string
++	at                           time.Time
++	eos                          bool
++	typ, mode                    int
++	beganAgo, detectedAgo, endedAgo int64 // ms of audio before it was taken
++	speechMs                        int64
++	metaSize, metaLen            int
++	meta, raw                    []byte
++}
++
++// nttApply gives a new decoder the mode the others have.
++func (b *pryonBackend) nttApply(id string, d *pryonDecoder) {
++	if b.ntt.mode == 0 {
++		return
++	}
++	if rc := C.ntt_mode(d.dec, C.int(b.ntt.mode)); rc != 0 {
++		slog.Warn("Amazon's engine: turn taking refused", "id", id, "mode", nttModeName(b.ntt.mode), "rc", int(rc))
++	}
++}
++
++// nttFeed is the turn taking's part of feed: the file looked at now and then, and what came taken.
++func (b *pryonBackend) nttFeed() {
++	t := &b.ntt
++	if b.total >= t.lookAt {
++		t.lookAt = b.total + nttLook
++		b.nttLook()
++	}
++	if t.out == nil {
++		return // never on: nothing can have come
++	}
++	var lost C.uint
++	n := int(C.ntt_take(&t.events[0], C.int(len(t.events)), &lost))
++	if lost > 0 {
++		slog.Warn("Amazon's engine: turn-taking results lost", "count", int(lost))
++	}
++	now := time.Now()
++	for i := 0; i < n; i++ {
++		e := &t.events[i]
++		id, ok := b.byDec[C.GoString(&e.decoder[0])]
++		if !ok {
++			continue
++		}
++		d := b.decs[id]
++		ago := func(s C.uint64_t) int64 { return (int64(d.at) - int64(s)) / 16 }
++		ev := nttEvent{id: id, at: now, eos: e.eos != 0, typ: int(e._type), mode: int(e.mode),
++			raw: C.GoBytes(unsafe.Pointer(&e.raw[0]), C.int(len(e.raw)))}
++		if !ev.eos {
++			ev.beganAgo, ev.detectedAgo, ev.endedAgo = ago(e.begin), ago(e.detection), ago(e.end)
++			ev.speechMs = (int64(e.end) - int64(e.begin)) / 16
++			ev.metaSize, ev.metaLen = int(e.meta_size), int(e.meta_len)
++			if k := min(ev.metaLen, len(e.meta)); k > 0 {
++				ev.meta = C.GoBytes(unsafe.Pointer(&e.meta[0]), C.int(k))
++			}
++		}
++		select {
++		case t.out <- ev:
++		default:
++			slog.Warn("Amazon's engine: turn-taking result not logged, the logger is behind", "id", id)
++		}
++	}
++}
++
++// nttLook reads the file when it changed and gives every decoder the mode it asks for.
++func (b *pryonBackend) nttLook() {
++	t := &b.ntt
++	if t.broken {
++		return
++	}
++	path := filepath.Join(layout.StateDir, nttFile)
++	want, stamp := 0, "none"
++	if fi, err := os.Stat(path); err == nil {
++		stamp = fmt.Sprintf("%d %d", fi.Size(), fi.ModTime().UnixNano())
++		if stamp == t.stamp {
++			return
++		}
++		raw, err := os.ReadFile(path)
++		if err == nil {
++			want, err = strconv.Atoi(strings.TrimSpace(string(raw)))
++		}
++		if err != nil || want < 0 || want > nttMaxOn {
++			slog.Warn("Amazon's engine: turn taking: "+nttFile+" holds no mode 0 to 4, taken as off", "file", path)
++			want = 0
++		}
++	} else if t.stamp == stamp {
++		return
++	}
++	t.stamp = stamp
++	if want == t.mode {
++		return
++	}
++	if want != 0 && t.out == nil {
++		if e := C.ntt_init(); e != nil {
++			slog.Warn("Amazon's engine: no turn taking", "err", C.GoString(e))
++			t.broken = true
++			return
++		}
++		t.started.Do(func() {
++			t.out = make(chan nttEvent, 16)
++			go nttLogger(t.out)
++		})
++	}
++	for id, d := range b.decs {
++		if rc := C.ntt_mode(d.dec, C.int(want)); rc != 0 {
++			slog.Warn("Amazon's engine: turn taking refused", "id", id, "mode", nttModeName(want), "rc", int(rc))
++		}
++	}
++	slog.Info("Amazon's engine: turn taking, logged only", "mode", nttModeName(want), "was", nttModeName(t.mode),
++		"decoders", len(b.decs))
++	t.mode = want
++}
++
++// nttLogger logs and keeps each result, off the audio path.
++func nttLogger(in <-chan nttEvent) {
++	dir := filepath.Join(layout.StateDir, nttDir)
++	for e := range in {
++		if e.eos {
++			slog.Info("Amazon's engine: turn taking, end of speech", "id", e.id, "raw", hex.EncodeToString(e.raw))
++			nttKeepOne(dir, e, nil)
++			continue
++		}
++		doc, err := nttMetadata(e.meta)
++		args := []any{"id", e.id, "mode", nttModeName(e.mode), "type", e.typ, "speech_ms", e.speechMs,
++			"began_ms_ago", e.beganAgo, "detected_ms_ago", e.detectedAgo, "ended_ms_ago", e.endedAgo}
++		if err != nil {
++			args = append(args, "metadata", err.Error())
++		} else {
++			args = append(args, nttSummary(doc)...)
++		}
++		args = append(args, "metadata_bytes", e.metaSize, "metadata_read", e.metaLen)
++		if name := nttKeepOne(dir, e, doc); name != "" {
++			args = append(args, "kept", name)
++		}
++		slog.Info("Amazon's engine: turn taking", args...)
++	}
++}
++
++// nttMetadata unpacks a result's metadata: "JSON_GZ\0<length>\0" and gzip'd JSON, or plain JSON.
++func nttMetadata(m []byte) (map[string]any, error) {
++	if len(m) == 0 {
++		return nil, fmt.Errorf("none")
++	}
++	body := m
++	if rest, ok := bytes.CutPrefix(m, []byte("JSON_GZ\x00")); ok {
++		i := bytes.IndexByte(rest, 0)
++		if i < 0 {
++			return nil, fmt.Errorf("no length after JSON_GZ")
++		}
++		z, err := gzip.NewReader(bytes.NewReader(rest[i+1:]))
++		if err != nil {
++			return nil, fmt.Errorf("gzip: %v", err)
++		}
++		// a stream that ends early still gives what it held: kept when that is whole JSON
++		if body, err = io.ReadAll(io.LimitReader(z, 1<<20)); err != nil && (err != io.ErrUnexpectedEOF || len(body) == 0) {
++			return nil, fmt.Errorf("gzip: %v", err)
++		}
++	}
++	var doc map[string]any
++	if err := json.Unmarshal(body, &doc); err != nil {
++		n := min(len(m), 16)
++		return nil, fmt.Errorf("not JSON (%s…)", hex.EncodeToString(m[:n]))
++	}
++	return doc, nil
++}
++
++// nttSummary is what the engine decided and why, in a few log fields: each rule of its equation accepted (+) or not
++// (-), spans rejected since the last accept, how much it took the voice for Alexa's own, whether audio was playing.
++func nttSummary(doc map[string]any) []any {
++	var out []any
++	if s, ok := doc["nttMode"].(string); ok {
++		out = append(out, "engine_mode", s)
++	}
++	if fe, ok := doc["fusion_equation"].(map[string]any); ok {
++		if algos, ok := fe["algorithms"].(map[string]any); ok {
++			names := make([]string, 0, len(algos))
++			for n := range algos {
++				names = append(names, n)
++			}
++			sort.Strings(names)
++			var rules []string
++			for _, n := range names {
++				a, _ := algos[n].(map[string]any)
++				mark := "-"
++				if v, _ := a["accepted"].(bool); v {
++					mark = "+"
++				}
++				rules = append(rules, n+mark)
++			}
++			out = append(out, "rules", strings.Join(rules, " "))
++		}
++		for _, k := range []string{"accept_spans", "reject_spans", "reject_evals"} {
++			if v, ok := fe[k].(float64); ok {
++				out = append(out, k, int(v))
++			}
++		}
++	}
++	alexa, playing := -1.0, false
++	for k, v := range doc {
++		m, ok := v.(map[string]any)
++		if !ok || !(strings.HasPrefix(k, "ntt_sid") || k == "WAIT_FOR_SID") {
++			continue
++		}
++		ps, _ := m["tracked_profiles"].([]any)
++		for _, p := range ps {
++			pm, _ := p.(map[string]any)
++			if s, ok := pm["score"].(float64); ok && pm["speakerId"] == "stephanie" {
++				alexa = max(alexa, s)
++			}
++			if v, _ := pm["isAudioPlaying"].(float64); v != 0 {
++				playing = true
++			}
++		}
++	}
++	if alexa >= 0 {
++		out = append(out, "alexa_voice", fmt.Sprintf("%.2f", alexa))
++	}
++	out = append(out, "audio_playing", playing)
++	if cp, ok := doc["clientProperties"].(map[string]any); ok && len(cp) > 0 {
++		j, _ := json.Marshal(cp)
++		out = append(out, "client_properties", string(j))
++	}
++	return out
++}
++
++// nttKeepOne writes a result to dir (the newest nttKeep kept), its file's name or "" when not written.
++func nttKeepOne(dir string, e nttEvent, doc map[string]any) string {
++	if err := os.MkdirAll(dir, 0o700); err != nil {
++		return ""
++	}
++	kind := nttModeName(e.mode)
++	if e.eos {
++		kind = "eos"
++	}
++	name := e.at.Format("20060102-150405.000") + "-" + strings.ReplaceAll(kind, " ", "_") + ".json"
++	rec := map[string]any{"time": e.at.Format(time.RFC3339Nano), "model": e.id, "end_of_speech": e.eos,
++		"type": e.typ, "mode": e.mode, "speech_ms": e.speechMs, "began_ms_ago": e.beganAgo,
++		"detected_ms_ago": e.detectedAgo, "ended_ms_ago": e.endedAgo, "metadata_bytes": e.metaSize, "metadata_read": e.metaLen,
++		"raw": hex.EncodeToString(e.raw), "metadata": doc}
++	j, err := json.MarshalIndent(rec, "", " ")
++	if err != nil || os.WriteFile(filepath.Join(dir, name), j, 0o600) != nil {
++		return ""
++	}
++	if ents, err := os.ReadDir(dir); err == nil && len(ents) > nttKeep {
++		for _, old := range ents[:len(ents)-nttKeep] { // ReadDir sorts by name, which is the time
++			os.Remove(filepath.Join(dir, old.Name()))
++		}
++	}
++	return name
++}

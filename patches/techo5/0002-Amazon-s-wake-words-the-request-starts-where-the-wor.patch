@@ -1,0 +1,1429 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: technolexa <build@localhost>
+Date: Tue, 01 Dec 2026 01:15:05 +0000
+Subject: [PATCH 2/3] Amazon's wake words: the request starts where the word
+ ends, by echo-dot-assist's aligner
+
+Amazon's engine reports a word ~150 ms after the point it was sure of, and
+that point is not the word's end: on 6 wake clips from this Show the audible
+"-xa" ran 100-300 ms past it, so the fixed 250 ms reach sent "So.", "uh",
+"Alexa," to speech to text. echo-dot-assist measured it on 4586 requests:
+Amazon's end alone right 42 %, its aligner 74 % (docs/wake-word-end.md).
+
+lib/wakealign: echo-dot-assist's wakealign.c/.h as they are (MIT,
+LICENSE.echo-dot-assist, at e3253ba), a statefile_write stand-in, a cgo
+wrapper (cgo builds only). Models are hassmic's, read from /system/hassmic
+(alexa-en-US.wa + english_mfa.was; hassmic's choice on this Show).
+
+Pryon backend: an accept is held until 0.5 s past Amazon's end is in, the
+word aligned off the audio path in [end-1.5 s, end+0.5 s] (one at a time,
+learning included), an answer taken only within [end-0.4 s, end+0.5 s]; the
+wake is then reported with where the request starts (aligned end, or the
+middle of a pause after it). Without an aligner or an answer in time: 100 ms
+before Amazon's end. The household's speaker adaptation (fMLLR) is kept in
+the state folder, as on the Echo.
+
+voice: a wake turn's history reaches back exactly to that start (capped at
+mic.Held); unchanged where no engine says. The report comes ~0.4 s later than
+before; the request is taken from the history, nothing is lost.
+---
+ echod/internal/feature/detect/contest.go      |   7 +
+ .../internal/feature/detect/pryon_android.go  | 218 ++++++-
+ echod/internal/feature/detect/speechfrom.go   |  27 +
+ echod/internal/feature/voice/conversation.go  |   7 +
+ echod/internal/feature/voice/speechfrom.go    |  42 ++
+ .../internal/feature/voice/speechfrom_test.go |  36 ++
+ .../lib/wakealign/LICENSE.echo-dot-assist     |  21 +
+ echod/internal/lib/wakealign/doc.go           |   3 +
+ echod/internal/lib/wakealign/statefile.c      |  29 +
+ echod/internal/lib/wakealign/statefile.h      |   7 +
+ echod/internal/lib/wakealign/wakealign.c      | 543 ++++++++++++++++++
+ echod/internal/lib/wakealign/wakealign.go     | 117 ++++
+ echod/internal/lib/wakealign/wakealign.h      |  78 +++
+ .../internal/lib/wakealign/wakealign_test.go  |  58 ++
+ 14 files changed, 1189 insertions(+), 4 deletions(-)
+ create mode 100644 echod/internal/feature/detect/speechfrom.go
+ create mode 100644 echod/internal/feature/voice/speechfrom.go
+ create mode 100644 echod/internal/feature/voice/speechfrom_test.go
+ create mode 100644 echod/internal/lib/wakealign/LICENSE.echo-dot-assist
+ create mode 100644 echod/internal/lib/wakealign/doc.go
+ create mode 100644 echod/internal/lib/wakealign/statefile.c
+ create mode 100644 echod/internal/lib/wakealign/statefile.h
+ create mode 100644 echod/internal/lib/wakealign/wakealign.c
+ create mode 100644 echod/internal/lib/wakealign/wakealign.go
+ create mode 100644 echod/internal/lib/wakealign/wakealign.h
+ create mode 100644 echod/internal/lib/wakealign/wakealign_test.go
+
+diff --git a/echod/internal/feature/detect/contest.go b/echod/internal/feature/detect/contest.go
+index 1471c14..3703b13 100644
+--- a/echod/internal/feature/detect/contest.go
++++ b/echod/internal/feature/detect/contest.go
+@@ -6,6 +6,7 @@ import (
+ 	"time"
+ 
+ 	"github.com/HuskerMinion/techo5/echod/internal/feature/nearest"
++	"github.com/HuskerMinion/techo5/echod/internal/feature/voice"
+ )
+ 
+ // contestWindow is how far apart a wake word and a command word can cross and still be one thing said.
+@@ -126,6 +127,12 @@ func (d *Detect) wakeHeard(slot int) {
+ 	if !ok {
+ 		return
+ 	}
++	// Where the request starts, where the engine that heard the word knows it (pryon_android.go).
++	if m, ok := d.engine.Loaded(slot); ok {
++		if from, ok := takeSpeechFrom(m.ID); ok {
++			voice.SpeechFrom(slot, from)
++		}
++	}
+ 	if !hold {
+ 		nearest.Get().Woke(slot)
+ 		return
+diff --git a/echod/internal/feature/detect/pryon_android.go b/echod/internal/feature/detect/pryon_android.go
+index 59e802c..a446d2d 100644
+--- a/echod/internal/feature/detect/pryon_android.go
++++ b/echod/internal/feature/detect/pryon_android.go
+@@ -144,10 +144,17 @@ import "C"
+ import (
+ 	"fmt"
+ 	"log/slog"
++	"os"
++	"path/filepath"
++	"strings"
+ 	"sync"
++	"sync/atomic"
++	"time"
+ 	"unsafe"
+ 
++	"github.com/HuskerMinion/techo5/echod/internal/layout"
+ 	"github.com/HuskerMinion/techo5/echod/internal/lib/wake"
++	"github.com/HuskerMinion/techo5/echod/internal/lib/wakealign"
+ )
+ 
+ const (
+@@ -155,6 +162,28 @@ const (
+ 	pryonAccept   = 2
+ )
+ 
++// Where the request after an accepted word starts (echo-dot-assist's way, main.c word_tail_end): Amazon's end is
++// where the engine was sure, not where the word ends, and starting there cuts the command's first sound or leaves the
++// word's tail in about half the time. So an accept is held until half a second past that end is in, the word is
++// aligned in the window around it (lib/wakealign) off the audio path, and the wake is reported with where the request
++// starts (setSpeechFrom): the aligned end, or the middle of a pause after it. Without an aligner, or with no answer
++// near Amazon's end, or none within a second past the window, the request starts pryonFallback before Amazon's end, as
++// a turn always reached back: the word's tail rather than the command's first word.
++const (
++	pryonRate      = 16000
++	pryonRecent    = 3 * pryonRate               // what is kept of what was fed: the window and the wait
++	pryonEarliest  = 4 * pryonRate / 10          // an aligned end may be up to 0.4 s before Amazon's (main.c align_near)
++	pryonLate      = wakealign.After + pryonRate // the answer is waited for until 1 s past the window
++	pryonFallback  = pryonRate / 10              // 100 ms before Amazon's end without an aligned one
++	adaptSaveEvery = 10 * time.Minute
++)
++
++// AlignDir is where the aligners are: hassmic's install on an Echo running Fire OS. A var, for tests.
++var AlignDir = "/system/hassmic"
++
++// alignLocale is the spoken language's model: hassmic's choice on this household's Show (en-US, the word's own).
++var alignLocale = "en-US"
++
+ var (
+ 	pryonOnce sync.Once
+ 	pryonErr  error
+@@ -163,7 +192,17 @@ var (
+ // pryonDecoder is one wake word's model set and decoder in the library, under ids of its own.
+ type pryonDecoder struct {
+ 	set, dec *C.char
+-	at       uint64 // samples pushed: the decoder's clock
++	at       uint64           // samples pushed: the decoder's clock
++	base     uint64           // the backend's count when it was made, which maps the decoder's clock onto recent
++	align    *wakealign.Model // nil: none for this word
++	pending  *pryonWord       // an accept waiting for its alignment
++}
++
++// pryonWord is an accepted word on its way to being reported.
++type pryonWord struct {
++	end     uint64 // Amazon's end, on the backend's count
++	started bool
++	done    chan int64 // the aligned start on the backend's count, -1 none
+ }
+ 
+ type pryonBackend struct {
+@@ -174,6 +213,18 @@ type pryonBackend struct {
+ 	gone   []string
+ 	events [32]C.pryon_event
+ 	serial int
++
++	recent []int16 // the last pryonRecent samples fed; total how many in all
++	total  uint64
++
++	aligning atomic.Bool            // one alignment at a time, learning included, as on the Echo (main.c align_busy)
++	adapts   map[uint64]*adaptState // the household's speaker adaptation, per feature space
++}
++
++type adaptState struct {
++	a     *wakealign.Adapt
++	saved time.Time
++	at    int // requests when last saved
+ }
+ 
+ func newPryonBackend() (backend, error) {
+@@ -185,7 +236,24 @@ func newPryonBackend() (backend, error) {
+ 	if pryonErr != nil {
+ 		return nil, pryonErr
+ 	}
+-	return &pryonBackend{decs: map[string]*pryonDecoder{}, byDec: map[string]string{}, scores: map[string]float64{}}, nil
++	return &pryonBackend{decs: map[string]*pryonDecoder{}, byDec: map[string]string{}, scores: map[string]float64{},
++		adapts: map[uint64]*adaptState{}}, nil
++}
++
++// alignerFor is the aligner of a firmware word ("amazon_alexa" -> alexa-en-US.wa), nil where there is none.
++func alignerFor(id string) *wakealign.Model {
++	word := strings.TrimPrefix(id, "amazon_")
++	path := filepath.Join(AlignDir, word+"-"+alignLocale+".wa")
++	if _, err := os.Stat(path); err != nil {
++		return nil
++	}
++	m, err := wakealign.Load(path)
++	if err != nil {
++		slog.Warn("wake word aligner not loaded", "id", id, "err", err)
++		return nil
++	}
++	slog.Info("wake word aligned", "id", id, "by", path)
++	return m
+ }
+ 
+ func (b *pryonBackend) load(m wake.Model) error {
+@@ -199,12 +267,13 @@ func (b *pryonBackend) load(m wake.Model) error {
+ 	b.serial++
+ 	setID := fmt.Sprintf("techo5-ms-%d", b.serial)
+ 	decID := fmt.Sprintf("techo5-dec-%d", b.serial)
+-	d := &pryonDecoder{set: C.CString(setID), dec: C.CString(decID)}
++	d := &pryonDecoder{set: C.CString(setID), dec: C.CString(decID), base: b.total, align: alignerFor(m.ID)}
+ 	manifest := C.CString(m.Path)
+ 	defer C.free(unsafe.Pointer(manifest))
+ 	if rc := C.pryon_open(d.set, d.dec, manifest); rc != 0 {
+ 		C.free(unsafe.Pointer(d.set))
+ 		C.free(unsafe.Pointer(d.dec))
++		d.align.Close()
+ 		return fmt.Errorf("wake: Amazon's engine refused %s (%d)", m.Path, int(rc))
+ 	}
+ 	b.decs[m.ID] = d
+@@ -228,6 +297,8 @@ func (b *pryonBackend) unloadLocked(id string) {
+ 	delete(b.byDec, C.GoString(d.dec))
+ 	C.free(unsafe.Pointer(d.set))
+ 	C.free(unsafe.Pointer(d.dec))
++	// d.align is not freed: an alignment's learning may still read it after the wake was reported, and a word is
++	// only unloaded when another is chosen (about 200 KB each).
+ 	delete(b.decs, id)
+ 	delete(b.scores, id)
+ }
+@@ -236,6 +307,11 @@ func (b *pryonBackend) feed(frame []int16) (map[string]float64, bool) {
+ 	b.mu.Lock()
+ 	defer b.mu.Unlock()
+ 	if len(frame) > 0 {
++		b.recent = append(b.recent, frame...)
++		if over := len(b.recent) - pryonRecent; over > 0 {
++			b.recent = append(b.recent[:0], b.recent[over:]...)
++		}
++		b.total += uint64(len(frame))
+ 		for id, d := range b.decs {
+ 			if rc := C.pryon_push(d.dec, C.uint64_t(d.at), (*C.int16_t)(unsafe.Pointer(&frame[0])), C.uint32_t(len(frame))); rc != 0 {
+ 				slog.Error("wake word dropped: Amazon's engine refused audio", "id", id, "rc", int(rc))
+@@ -264,16 +340,150 @@ func (b *pryonBackend) feed(frame []int16) (map[string]float64, bool) {
+ 		lag := float64(d.at-uint64(e.end)) / 16
+ 		switch int(e._type) {
+ 		case pryonAccept:
+-			b.scores[id] = 1
+ 			slog.Info("Amazon's engine: accept", "id", id, "word_ms", float64(uint64(e.end)-uint64(e.begin))/16, "reported_after_ms", lag)
++			if d.pending == nil {
++				d.pending = &pryonWord{end: d.base + uint64(e.end)}
++			}
+ 		case pryonNearMiss:
+ 			b.scores[id] = max(b.scores[id], NearMiss)
+ 			slog.Info("Amazon's engine: near miss", "id", id, "reported_after_ms", lag)
+ 		}
+ 	}
++	for id, d := range b.decs {
++		if d.pending != nil {
++			b.advance(id, d)
++		}
++	}
+ 	return b.scores, true
+ }
+ 
++// advance moves an accepted word on: its alignment started once the window is in, its wake reported once the answer
++// is (or the wait is over), with where the request starts.
++func (b *pryonBackend) advance(id string, d *pryonDecoder) {
++	w := d.pending
++	if d.align == nil {
++		b.report(id, d, -1, "no aligner for this word")
++		return
++	}
++	if !w.started {
++		if b.total < w.end+wakealign.After {
++			return // the window fills
++		}
++		if b.aligning.Load() {
++			b.report(id, d, -1, "an alignment was already running")
++			return
++		}
++		first := b.total - uint64(len(b.recent))
++		from := max(first, w.end-min(w.end, wakealign.Before))
++		win := append([]int16(nil), b.recent[from-first:w.end+wakealign.After-first]...)
++		ad := b.adaptFor(d.align.Space())
++		w.started, w.done = true, make(chan int64, 1)
++		b.aligning.Store(true)
++		model := d.align
++		go b.align(model, ad, win, from, w.end, w.done)
++		return
++	}
++	select {
++	case at := <-w.done:
++		b.report(id, d, at, "")
++	default:
++		if b.total >= w.end+pryonLate {
++			b.report(id, d, -1, "the aligner took over a second")
++		}
++	}
++}
++
++// align runs one alignment off the audio path (main.c align_thread): through the household's adaptation where it has a
++// transform, plainly where that finds nothing near Amazon's end; what it settled on is learnt from.
++func (b *pryonBackend) align(m *wakealign.Model, ad *adaptState, win []int16, from, end uint64, done chan<- int64) {
++	defer b.aligning.Store(false)
++	began := time.Now()
++	near := func(e int) bool {
++		at := int64(from) + int64(e)
++		return e >= 0 && at >= int64(end)-pryonEarliest && at <= int64(end)+wakealign.After
++	}
++	e, adapted := -1, false
++	if ad != nil && ad.a.Have() {
++		e = m.End(win, ad.a, nil)
++		adapted = near(e)
++	}
++	if !adapted {
++		e = m.End(win, nil, nil)
++	}
++	at := int64(-1)
++	if near(e) {
++		at = int64(from) + int64(e)
++	}
++	slog.Info("Amazon's engine: the word aligned", "end_from_amazons_ms", func() any {
++		if at < 0 {
++			return "none near"
++		}
++		return (at - int64(end)) * 1000 / pryonRate
++	}(), "adapted", adapted, "took_ms", time.Since(began).Milliseconds())
++	done <- at
++	if ad != nil && at >= 0 {
++		var use *wakealign.Adapt
++		if adapted {
++			use = ad.a
++		}
++		m.End(win, use, ad.a)
++		had := ad.a.Have()
++		ad.a.Estimate()
++		if ad.a.Have() && !had {
++			slog.Info("wake word aligner: speaker adaptation in use", "requests", ad.a.Requests())
++		}
++		if time.Since(ad.saved) > adaptSaveEvery || ad.a.Requests() == wakealign.AdaptMin {
++			b.saveAdapt(m.Space(), ad)
++		}
++	}
++}
++
++// report says the wake (a score of 1) with where its request starts: at, on the backend's count, or without one
++// pryonFallback before Amazon's end.
++func (b *pryonBackend) report(id string, d *pryonDecoder, at int64, why string) {
++	w := d.pending
++	d.pending = nil
++	if at < 0 {
++		at = int64(w.end) - pryonFallback
++		slog.Info("Amazon's engine: the request starts just before Amazon's end", "id", id, "why", why)
++	}
++	ago := time.Duration(int64(b.total)-at) * time.Second / pryonRate
++	setSpeechFrom(id, time.Now().Add(-ago))
++	b.scores[id] = 1
++}
++
++// adaptFor is the household's adaptation for space, read from the state folder the first time.
++func (b *pryonBackend) adaptFor(space uint64) *adaptState {
++	if space == 0 {
++		return nil
++	}
++	if s, ok := b.adapts[space]; ok {
++		return s
++	}
++	s := &adaptState{a: wakealign.NewAdapt(space), saved: time.Now()}
++	if s.a.Load(adaptPath(space)) == nil {
++		slog.Info("wake word aligner: speaker adaptation read", "requests", s.a.Requests())
++	}
++	s.at = s.a.Requests()
++	b.adapts[space] = s
++	return s
++}
++
++func adaptPath(space uint64) string {
++	return filepath.Join(layout.StateDir, fmt.Sprintf("wakealign-%016x.adapt", space))
++}
++
++func (b *pryonBackend) saveAdapt(space uint64, s *adaptState) {
++	if s.a.Requests() == s.at {
++		return
++	}
++	if err := s.a.Save(adaptPath(space)); err != nil {
++		slog.Warn("wake word aligner: speaker adaptation not saved", "err", err)
++		return
++	}
++	s.saved, s.at = time.Now(), s.a.Requests()
++}
++
+ func (b *pryonBackend) failed() []string {
+ 	b.mu.Lock()
+ 	defer b.mu.Unlock()
+diff --git a/echod/internal/feature/detect/speechfrom.go b/echod/internal/feature/detect/speechfrom.go
+new file mode 100644
+index 0000000..772aae6
+--- /dev/null
++++ b/echod/internal/feature/detect/speechfrom.go
+@@ -0,0 +1,27 @@
++package detect
++
++import (
++	"sync"
++	"time"
++)
++
++// speechFrom is where the request after a word starts, by wake word id, for the turn it opens (wakeHeard,
++// voice.SpeechFrom). Set by a backend that knows (Amazon's, pryon_android.go), taken once.
++var speechFrom = struct {
++	sync.Mutex
++	at map[string]time.Time
++}{at: map[string]time.Time{}}
++
++func setSpeechFrom(id string, at time.Time) {
++	speechFrom.Lock()
++	speechFrom.at[id] = at
++	speechFrom.Unlock()
++}
++
++func takeSpeechFrom(id string) (time.Time, bool) {
++	speechFrom.Lock()
++	defer speechFrom.Unlock()
++	at, ok := speechFrom.at[id]
++	delete(speechFrom.at, id)
++	return at, ok && time.Since(at) < 3*time.Second
++}
+diff --git a/echod/internal/feature/voice/conversation.go b/echod/internal/feature/voice/conversation.go
+index 9bd20b5..0363737 100644
+--- a/echod/internal/feature/voice/conversation.go
++++ b/echod/internal/feature/voice/conversation.go
+@@ -1336,6 +1336,13 @@ func (c *conversation) start(n nextTurn) (started bool) {
+ 	if !n.chimed.IsZero() {
+ 		history = sinceChime(history, time.Since(n.chimed))
+ 	}
++	if n.woke && !n.confirmed && !n.followUp {
++		if from := afterTheWord(slot, history); from != history {
++			slog.Info("turn: the request starts where the word ended", "slot", slot+1, "history_ms", from.Milliseconds(),
++				"was_ms", history.Milliseconds())
++			history = from
++		}
++	}
+ 	c.startAudio(slot, n.followUp, hadAudio(n), history, n.chimed)
+ 	// The phrase is logged for a follow-up too, because it is what chose the pipeline — not because
+ 	// anyone said it.
+diff --git a/echod/internal/feature/voice/speechfrom.go b/echod/internal/feature/voice/speechfrom.go
+new file mode 100644
+index 0000000..ed5ce8e
+--- /dev/null
++++ b/echod/internal/feature/voice/speechfrom.go
+@@ -0,0 +1,42 @@
++package voice
++
++import (
++	"sync"
++	"time"
++
++	"github.com/HuskerMinion/techo5/echod/internal/hardware/mic"
++)
++
++// Where the request after a wake word starts, where the engine that heard the word knows it: Amazon's, through
++// echo-dot-assist's aligner (feature/detect/pryon_android.go, lib/wakealign), which reports a word once it knows where
++// the word ended. A wake word's turn otherwise reaches back a fixed mic.History before the word was heard; with this
++// it reaches back exactly to that start, as far as the microphones' history goes (mic.Held).
++var speechFrom = struct {
++	sync.Mutex
++	at map[int]time.Time
++}{at: map[int]time.Time{}}
++
++// SpeechFrom says where the request after the wake word in slot starts, for the turn it is about to open.
++func SpeechFrom(slot int, at time.Time) {
++	speechFrom.Lock()
++	speechFrom.at[slot] = at
++	speechFrom.Unlock()
++}
++
++// takeSpeechFrom is SpeechFrom's word for slot, taken once; a stale one is dropped.
++func takeSpeechFrom(slot int) (time.Time, bool) {
++	speechFrom.Lock()
++	defer speechFrom.Unlock()
++	at, ok := speechFrom.at[slot]
++	delete(speechFrom.at, slot)
++	return at, ok && time.Since(at) < mic.Held
++}
++
++// afterTheWord is a wake word turn's history: back to where its request starts when that is known, else history.
++func afterTheWord(slot int, history time.Duration) time.Duration {
++	at, ok := takeSpeechFrom(slot)
++	if !ok {
++		return history
++	}
++	return min(max(time.Since(at), 0), mic.Held)
++}
+diff --git a/echod/internal/feature/voice/speechfrom_test.go b/echod/internal/feature/voice/speechfrom_test.go
+new file mode 100644
+index 0000000..00b463a
+--- /dev/null
++++ b/echod/internal/feature/voice/speechfrom_test.go
+@@ -0,0 +1,36 @@
++package voice
++
++import (
++	"testing"
++	"time"
++
++	"github.com/HuskerMinion/techo5/echod/internal/hardware/mic"
++)
++
++func TestAfterTheWord(t *testing.T) {
++	near := func(got, want time.Duration) bool {
++		return got >= want-20*time.Millisecond && got <= want+80*time.Millisecond
++	}
++	// Known: the turn reaches back exactly there, later or earlier than the usual reach.
++	SpeechFrom(0, time.Now().Add(-100*time.Millisecond))
++	if got := afterTheWord(0, 400*time.Millisecond); !near(got, 100*time.Millisecond) {
++		t.Fatalf("later start: %v", got)
++	}
++	SpeechFrom(0, time.Now().Add(-600*time.Millisecond))
++	if got := afterTheWord(0, 250*time.Millisecond); !near(got, 600*time.Millisecond) {
++		t.Fatalf("earlier start: %v", got)
++	}
++	// Taken once.
++	if got := afterTheWord(0, 250*time.Millisecond); got != 250*time.Millisecond {
++		t.Fatalf("second take: %v", got)
++	}
++	// Never further back than the microphones keep; stale is ignored.
++	SpeechFrom(1, time.Now().Add(-mic.Held-time.Second))
++	if got := afterTheWord(1, 250*time.Millisecond); got != 250*time.Millisecond {
++		t.Fatalf("stale start used: %v", got)
++	}
++	// Not known: unchanged.
++	if got := afterTheWord(1, 250*time.Millisecond); got != 250*time.Millisecond {
++		t.Fatalf("unknown: %v", got)
++	}
++}
+diff --git a/echod/internal/lib/wakealign/LICENSE.echo-dot-assist b/echod/internal/lib/wakealign/LICENSE.echo-dot-assist
+new file mode 100644
+index 0000000..ace6cc7
+--- /dev/null
++++ b/echod/internal/lib/wakealign/LICENSE.echo-dot-assist
+@@ -0,0 +1,21 @@
++MIT License
++
++Copyright (c) 2026 Julian Imhof
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
+diff --git a/echod/internal/lib/wakealign/doc.go b/echod/internal/lib/wakealign/doc.go
+new file mode 100644
+index 0000000..6d0e4d2
+--- /dev/null
++++ b/echod/internal/lib/wakealign/doc.go
+@@ -0,0 +1,3 @@
++// Package wakealign is echo-dot-assist's wake word aligner; see wakealign.go. Without cgo it is empty: only the
++// Pryon backend on an Android build (feature/detect/pryon_android.go) uses it.
++package wakealign
+diff --git a/echod/internal/lib/wakealign/statefile.c b/echod/internal/lib/wakealign/statefile.c
+new file mode 100644
+index 0000000..200684d
+--- /dev/null
++++ b/echod/internal/lib/wakealign/statefile.c
+@@ -0,0 +1,29 @@
++/* statefile_write as echo-dot-assist's statefile.c does it: a temporary file, fsync, rename, fsync of the folder, so a
++ * power cut leaves the old file or the new one, never an empty one. */
++#define _POSIX_C_SOURCE 200809L
++#include "statefile.h"
++#include <fcntl.h>
++#include <libgen.h>
++#include <stdio.h>
++#include <string.h>
++#include <unistd.h>
++
++int statefile_write(const char *path, mode_t mode, const void *data, size_t len)
++{
++    char tmp[1024], dir[1024];
++    if (snprintf(tmp, sizeof tmp, "%s.tmp", path) >= (int)sizeof tmp) return -1;
++    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
++    if (fd < 0) return -1;
++    const char *p = data; size_t left = len;
++    while (left) {
++        ssize_t w = write(fd, p, left);
++        if (w <= 0) { close(fd); unlink(tmp); return -1; }
++        p += w; left -= (size_t)w;
++    }
++    if (fsync(fd) || close(fd)) { unlink(tmp); return -1; }
++    if (rename(tmp, path)) { unlink(tmp); return -1; }
++    snprintf(dir, sizeof dir, "%s", path);
++    int d = open(dirname(dir), O_RDONLY | O_CLOEXEC);
++    if (d >= 0) { fsync(d); close(d); }
++    return 0;
++}
+diff --git a/echod/internal/lib/wakealign/statefile.h b/echod/internal/lib/wakealign/statefile.h
+new file mode 100644
+index 0000000..1780663
+--- /dev/null
++++ b/echod/internal/lib/wakealign/statefile.h
+@@ -0,0 +1,7 @@
++/* Stand-in for echo-dot-assist's statefile.h: wakealign.c only writes its speaker adaptation through it. */
++#ifndef STATEFILE_H
++#define STATEFILE_H
++#include <stddef.h>
++#include <sys/types.h>
++int statefile_write(const char *path, mode_t mode, const void *data, size_t len);
++#endif
+diff --git a/echod/internal/lib/wakealign/wakealign.c b/echod/internal/lib/wakealign/wakealign.c
+new file mode 100644
+index 0000000..9a54ca6
+--- /dev/null
++++ b/echod/internal/lib/wakealign/wakealign.c
+@@ -0,0 +1,543 @@
++/* Where the wake word ends: see wakealign.h.  The reference is tools/wakealign/walign.py (numpy), which this follows
++ * step by step; tests/unit/wakealign_test.c holds the two to each other. */
++#include "wakealign.h"
++#include "statefile.h"
++#include <math.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#define FFT_N 512
++#define MAXCEP 16
++#define MAXMEL 40
++#define MAXDIM 64
++#ifndef PAUSE_MIN                       /* -D for tools/wakealign/corpus_eval.py --cflags (1000: without) */
++#define PAUSE_MIN 5                     /* frames of silence after the word that make a pause: 50 ms */
++#endif
++/* A pause by the level after the aligned end (pause_after): the room's floor within FLOOR_DB, PAUSE_FRAMES of it,
++ * starting within PAUSE_LOOK frames; the replay from its middle, at most PAUSE_INTO into it */
++#ifndef PAUSE_LOOK                      /* -D for tools/wakealign/corpus_eval.py --cflags */
++#define FLOOR_DB 6.0
++#define PAUSE_FRAMES 8
++#define PAUSE_LOOK 20
++#define PAUSE_INTO 30
++#endif
++
++
++static int cmp_double(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
++
++/* The corpus (testdata/corpus, tools/wakealign/corpus_eval.py, 4586 wake words of 30 voices, 2026-10-29): where the word
++ * runs into a pause the aligner often ends it early and its silence states do not follow (the last vowel and the
++ * room's reverb go to spn): a third of those left the word's tail in.  The level knows the pause: frames at the room's
++ * floor (its 10th percentile in the window, which starts 1.5 s ahead of the word), not merely under the word (a
++ * command's "s", "sch" lie 10-20 dB under its vowels, and taking those for a pause cut "stopp").  Right with it and
++ * the aligned silence's middle: in a pause 63 -> 90 %, the word alone 56 -> 85 %, said in one breath 62 -> 64 %,
++ * "stop" 79 -> 80 %; all 63 -> 74 %.  Looking 300 ms ahead rather than 200 gave 76 %, but took the silence after a
++ * one-word command for the pause ("Alexa, an": the whole command skipped; 45 starts over 300 ms into the command
++ * instead of 23; neither a rising level nor the time at speech level in between told them apart) */
++static long pause_after(const int16_t *pcm, long n, long at, int fshift)
++{
++    long nf = n / fshift, k = (at + fshift - 1) / fshift;
++    if (nf < 10 || k >= nf) return at;
++    double *db = malloc(sizeof(double) * nf * 2), *sorted = db + nf;
++    if (!db) return at;
++    for (long f = 0; f < nf; f++) {
++        double s = 0;
++        for (int i = 0; i < fshift; i++) { double v = pcm[f * fshift + i]; s += v * v; }
++        db[f] = sorted[f] = 10 * log10(s / fshift + 1);
++    }
++    qsort(sorted, (size_t)nf, sizeof *sorted, cmp_double);
++    double pos = (nf - 1) * 0.1, floor_db = sorted[(long)pos] + (pos - (long)pos) * (sorted[(long)pos + 1 < nf ? (long)pos + 1 : (long)pos] - sorted[(long)pos]);
++    long out = at;
++    for (long t = k; t < nf && t < k + PAUSE_LOOK; ) {
++        if (db[t] >= floor_db + FLOOR_DB) { t++; continue; }
++        long u = t;
++        while (u < nf && db[u] < floor_db + FLOOR_DB) u++;
++        if (u - t >= PAUSE_FRAMES) { out = (t + ((u - t) / 2 < PAUSE_INTO ? (u - t) / 2 : PAUSE_INTO)) * fshift; break; }
++        t = u;
++    }
++    free(db);
++    return out;
++}
++
++struct wakealign {
++    int ncep, nmel, flen, fshift, lctx, rctx;
++    float low, high, preemph, lifter;
++    int lda_rows, lda_cols; float *lda;                /* rows x cols, cols = ncep * (lctx + 1 + rctx) */
++    int npdf, dim; int *goff; float *gconst, *mi, *iv; /* per pdf: gaussians goff[p] .. goff[p + 1] */
++    int nstates; int *pdf, *aoff, *adest; float *aw;   /* arcs of state s: aoff[s] .. aoff[s + 1] */
++    int *poff, *psrc; float *pw;                        /* the same arcs by destination (predecessors) */
++    int nentry; int *estate; float *ew;
++    float *final; int nlast; int *last; float ascale;
++    unsigned char *sil;                                 /* per state: one of silence's (PAUSE_MIN, wakealign_end) */
++    uint64_t space;                                     /* FNV-1a of the LDA: the feature space (wakealign_space) */
++    float banks[MAXMEL][FFT_N / 2 + 1], dct[MAXCEP][MAXMEL], lift[MAXCEP], win[1024];
++    float cw[FFT_N / 2], sw[FFT_N / 2]; int rev[FFT_N];
++};
++
++static int rd(FILE *f, void *p, size_t n) { return fread(p, 1, n, f) == n; }
++
++static float half(uint16_t h)                       /* IEEE 754 binary16 */
++{
++    int e = h >> 10 & 31, m = h & 1023; float v;
++    if (e == 0) v = ldexpf((float)m, -24);
++    else if (e == 31) v = m ? NAN : INFINITY;
++    else v = ldexpf((float)(m | 1024), e - 25);
++    return h & 0x8000 ? -v : v;
++}
++
++static uint32_t fnv32(uint32_t h, const void *p, size_t n) { const unsigned char *b = p; while (n--) h = (h ^ *b++) * 16777619u; return h; }
++
++static int rd_half(FILE *f, float *out, size_t n, uint32_t *h)   /* n float16s into floats, their bytes into h */
++{
++    uint16_t buf[256];
++    while (n) {
++        size_t k = n < 256 ? n : 256;
++        if (!rd(f, buf, k * 2)) return 0;
++        *h = fnv32(*h, buf, k * 2);
++        for (size_t i = 0; i < k; i++) out[i] = half(buf[i]);
++        out += k; n -= k;
++    }
++    return 1;
++}
++static int ru(FILE *f, int *v) { uint32_t u; if (!rd(f, &u, 4)) return 0; *v = (int)u; return 1; }
++
++static float mel(float f) { return 1127.0f * logf(1.0f + f / 700.0f); }
++
++static void tables(struct wakealign *w)
++{
++    /* Kaldi's MelBanks: bins spaced evenly in mel between low and high, weights on the FFT bins 0 .. N/2 - 1 */
++    float ml = mel(w->low), mh = mel(w->high), d = (mh - ml) / (w->nmel + 1), bw = 16000.0f / FFT_N;
++    memset(w->banks, 0, sizeof w->banks);
++    for (int b = 0; b < w->nmel; b++) {
++        float l = ml + b * d, c = ml + (b + 1) * d, r = ml + (b + 2) * d;
++        for (int i = 0; i < FFT_N / 2; i++) {
++            float m = mel(bw * i);
++            if (m > l && m < r) w->banks[b][i] = m <= c ? (m - l) / (c - l) : (r - m) / (r - c);
++        }
++    }
++    for (int k = 0; k < w->ncep; k++)
++        for (int j = 0; j < w->nmel; j++)
++            w->dct[k][j] = (float)(k ? sqrt(2.0 / w->nmel) * cos(M_PI / w->nmel * (j + 0.5) * k) : sqrt(1.0 / w->nmel));
++    for (int k = 0; k < w->ncep; k++) w->lift[k] = 1.0f + 0.5f * w->lifter * sinf((float)M_PI * k / w->lifter);
++    for (int i = 0; i < w->flen; i++) w->win[i] = (float)pow(0.5 - 0.5 * cos(2 * M_PI * i / (w->flen - 1)), 0.85);   /* Povey */
++    for (int i = 0; i < FFT_N / 2; i++) { w->cw[i] = (float)cos(2 * M_PI * i / FFT_N); w->sw[i] = (float)-sin(2 * M_PI * i / FFT_N); }
++    for (int i = 0; i < FFT_N; i++) {
++        int r = 0;
++        for (int b = 1, x = i; b < FFT_N; b <<= 1, x >>= 1) r = r << 1 | (x & 1);
++        w->rev[i] = r;
++    }
++}
++
++/* A word's file (version 3) names the shared file of its acoustic model next to it (walign.py write_shared: feature
++ * settings, LDA, every GMM the words of that model use, one copy each) and the GMMs it takes from there by place, each
++ * with a check of its bytes, so a shared file made anew for other words is refused rather than read wrong.  Only the
++ * word's GMMs are read: as much memory as a file of its own took (~200 KB as floats) */
++static int shared_name(const char *s)              /* a plain file name: no path, nothing hidden */
++{
++    size_t n = strlen(s);
++    if (n < 5 || s[0] == '.' || strcmp(s + n - 4, ".was")) return 0;
++    for (; *s; s++) if (!((*s >= 'a' && *s <= 'z') || (*s >= '0' && *s <= '9') || *s == '_' || *s == '-' || *s == '.')) return 0;
++    return 1;
++}
++
++struct wakealign *wakealign_load(const char *path)
++{
++    FILE *f = fopen(path, "rb"), *s = NULL;
++    if (!f) return NULL;
++    struct wakealign *w = calloc(1, sizeof *w);
++    char magic[4], name[64], sp[600] = ""; int ver = 0, nl = 0, nall = 0; uint32_t *idx = NULL; long size = 0;
++    int ok = w && rd(f, magic, 4) && !memcmp(magic, "HMWA", 4) && ru(f, &ver) && ver == 3;
++    ok = ok && ru(f, &nl) && nl > 0 && nl < (int)sizeof name && rd(f, name, (size_t)nl);
++    if (ok) { name[nl] = 0; ok = shared_name(name); }
++    if (ok) {
++        const char *slash = strrchr(path, '/');
++        snprintf(sp, sizeof sp, "%.*s%s", slash ? (int)(slash - path + 1) : 0, path, name);
++        ok = (s = fopen(sp, "rb")) != NULL && !fseek(s, 0, SEEK_END) && (size = ftell(s)) > 0 && !fseek(s, 0, SEEK_SET);
++    }
++    ok = ok && rd(s, magic, 4) && !memcmp(magic, "HMWS", 4) && ru(s, &ver) && ver == 1;
++    ok = ok && ru(s, &w->ncep) && ru(s, &w->nmel) && ru(s, &w->flen) && ru(s, &w->fshift) && ru(s, &w->lctx) && ru(s, &w->rctx)
++         && rd(s, &w->low, 4) && rd(s, &w->high, 4) && rd(s, &w->preemph, 4) && rd(s, &w->lifter, 4);
++    ok = ok && w->ncep > 0 && w->ncep <= MAXCEP && w->nmel > 0 && w->nmel <= MAXMEL && w->flen > 0 && w->flen <= FFT_N
++         && w->fshift > 0 && w->lctx >= 0 && w->rctx >= 0 && w->lctx + w->rctx < 16;
++    ok = ok && ru(s, &w->lda_rows) && ru(s, &w->lda_cols) && w->lda_rows > 0 && w->lda_rows <= MAXDIM
++         && w->lda_cols == w->ncep * (w->lctx + 1 + w->rctx);
++    if (ok) { w->lda = malloc(sizeof(float) * w->lda_rows * w->lda_cols); ok = w->lda && rd(s, w->lda, sizeof(float) * w->lda_rows * w->lda_cols); }
++    ok = ok && ru(s, &nall) && ru(s, &w->dim) && nall > 0 && nall < 65536 && w->dim == w->lda_rows;
++    if (ok) { idx = malloc(sizeof(uint32_t) * 2 * (size_t)nall); ok = idx && rd(s, idx, sizeof(uint32_t) * 2 * (size_t)nall); }
++    ok = ok && ru(f, &w->npdf) && w->npdf > 0 && w->npdf < 4096;
++    if (ok) {
++        w->goff = calloc(w->npdf + 1, sizeof *w->goff);
++        int cap = 0, n = 0; ok = w->goff != NULL;
++        for (int p = 0; ok && p < w->npdf; p++) {
++            int k, chk; ok = ru(f, &k) && ru(f, &chk) && k >= 0 && k < nall;
++            if (!ok) break;
++            int g = (int)idx[2 * k]; long at = (long)idx[2 * k + 1];
++            ok = g > 0 && g <= 512 && at >= 0 && at <= size && (long)g * (4 + 4 * w->dim) <= size - at;  /* gmm_loglike sums at most 512 */
++            if (ok && n + g > cap) {
++                cap = (n + g) * 2;
++                w->gconst = realloc(w->gconst, sizeof(float) * cap); w->mi = realloc(w->mi, sizeof(float) * cap * w->dim);
++                w->iv = realloc(w->iv, sizeof(float) * cap * w->dim);
++                ok = w->gconst && w->mi && w->iv;
++            }
++            uint32_t h = 2166136261u;
++            ok = ok && !fseek(s, at, SEEK_SET) && rd(s, w->gconst + n, sizeof(float) * g);
++            if (ok) h = fnv32(h, w->gconst + n, sizeof(float) * g);
++            ok = ok && rd_half(s, w->mi + (size_t)n * w->dim, (size_t)g * w->dim, &h) && rd_half(s, w->iv + (size_t)n * w->dim, (size_t)g * w->dim, &h)
++                 && h == (uint32_t)chk;
++            n += g; w->goff[p + 1] = n;
++        }
++    }
++    free(idx);
++    if (s) fclose(s);
++    ok = ok && ru(f, &w->nstates) && w->nstates > 0 && w->nstates < 4096;
++    if (ok) {
++        int cap = w->nstates * 4, n = 0;
++        w->pdf = malloc(sizeof(int) * w->nstates); w->aoff = calloc(w->nstates + 1, sizeof(int));
++        w->adest = malloc(sizeof(int) * cap); w->aw = malloc(sizeof(float) * cap);
++        ok = w->pdf && w->aoff && w->adest && w->aw;
++        for (int s = 0; ok && s < w->nstates; s++) {
++            int na; ok = ru(f, &w->pdf[s]) && w->pdf[s] >= 0 && w->pdf[s] < w->npdf && ru(f, &na) && na >= 0 && na < 4096;
++            if (ok && n + na > cap) { cap = (n + na) * 2; w->adest = realloc(w->adest, sizeof(int) * cap); w->aw = realloc(w->aw, sizeof(float) * cap); ok = w->adest && w->aw; }
++            for (int a = 0; ok && a < na; a++, n++) ok = ru(f, &w->adest[n]) && w->adest[n] >= 0 && w->adest[n] < w->nstates && rd(f, &w->aw[n], 4);
++            w->aoff[s + 1] = n;
++        }
++    }
++    ok = ok && ru(f, &w->nentry) && w->nentry > 0 && w->nentry <= w->nstates;
++    if (ok) {
++        w->estate = malloc(sizeof(int) * w->nentry); w->ew = malloc(sizeof(float) * w->nentry);
++        ok = w->estate && w->ew;
++        for (int i = 0; ok && i < w->nentry; i++) ok = ru(f, &w->estate[i]) && w->estate[i] >= 0 && w->estate[i] < w->nstates && rd(f, &w->ew[i], 4);
++    }
++    if (ok) { w->final = malloc(sizeof(float) * w->nstates); ok = w->final && rd(f, w->final, sizeof(float) * w->nstates); }
++    ok = ok && ru(f, &w->nlast) && w->nlast > 0 && w->nlast <= w->nstates;
++    if (ok) {
++        w->last = malloc(sizeof(int) * w->nlast); ok = w->last != NULL;
++        for (int i = 0; ok && i < w->nlast; i++) ok = ru(f, &w->last[i]) && w->last[i] >= 0 && w->last[i] < w->nstates;
++    }
++    ok = ok && rd(f, &w->ascale, 4);
++    fclose(f);
++    if (ok) {                                       /* the arcs by destination, for the Viterbi */
++        int na = w->aoff[w->nstates];
++        w->poff = calloc(w->nstates + 1, sizeof(int)); w->psrc = malloc(sizeof(int) * (na + 1)); w->pw = malloc(sizeof(float) * (na + 1));
++        ok = w->poff && w->psrc && w->pw;
++        for (int a = 0; ok && a < na; a++) w->poff[w->adest[a] + 1]++;
++        for (int s = 0; ok && s < w->nstates; s++) w->poff[s + 1] += w->poff[s];
++        int *fill = ok ? calloc(w->nstates, sizeof(int)) : NULL; ok = ok && fill;
++        for (int s = 0; ok && s < w->nstates; s++)
++            for (int a = w->aoff[s]; a < w->aoff[s + 1]; a++) {
++                int d = w->adest[a], k = w->poff[d] + fill[d]++;
++                w->psrc[k] = s; w->pw[k] = w->aw[a];
++            }
++        free(fill);
++    }
++    if (ok) {                                       /* silence's states: those with the pdfs of the leading silence's 5, the
++                                                     * first entry's (walign.py build: sil_start first, then the word) */
++        w->sil = calloc(w->nstates, 1); ok = w->sil != NULL;
++        if (ok && w->estate[0] == 0 && w->nstates > 5)
++            for (int s = 0; s < w->nstates; s++)
++                for (int k = 0; k < 5; k++) if (w->pdf[s] == w->pdf[k]) w->sil[s] = 1;
++    }
++    if (!ok) { fprintf(stderr, "wakealign: %s: not an aligner model%s%s\n", path, sp[0] ? " with " : "", sp); wakealign_free(w); return NULL; }
++    tables(w);
++    w->space = 1469598103934665603ULL;
++    for (size_t i = 0; i < sizeof(float) * w->lda_rows * w->lda_cols; i++) w->space = (w->space ^ ((unsigned char *)w->lda)[i]) * 1099511628211ULL;
++    return w;
++}
++
++void wakealign_free(struct wakealign *w)
++{
++    if (!w) return;
++    free(w->lda); free(w->goff); free(w->gconst); free(w->mi); free(w->iv); free(w->pdf); free(w->aoff); free(w->adest);
++    free(w->aw); free(w->poff); free(w->psrc); free(w->pw); free(w->estate); free(w->ew); free(w->final); free(w->last); free(w->sil); free(w);
++}
++
++static void fft(const struct wakealign *w, float *re, float *im)
++{
++    for (int i = 0; i < FFT_N; i++) if (i < w->rev[i]) { float t = re[i]; re[i] = re[w->rev[i]]; re[w->rev[i]] = t; t = im[i]; im[i] = im[w->rev[i]]; im[w->rev[i]] = t; }
++    for (int len = 2; len <= FFT_N; len <<= 1) {
++        int half = len / 2, step = FFT_N / len;
++        for (int i = 0; i < FFT_N; i += len)
++            for (int k = 0; k < half; k++) {
++                float wr = w->cw[k * step], wi = w->sw[k * step];
++                int a = i + k, b = a + half;
++                float tr = re[b] * wr - im[b] * wi, ti = re[b] * wi + im[b] * wr;
++                re[b] = re[a] - tr; im[b] = im[a] - ti; re[a] += tr; im[a] += ti;
++            }
++    }
++}
++
++/* Kaldi's MFCC with snip_edges false: frame t centred on sample t * shift + shift / 2, the signal reflected at its ends */
++static void mfcc(const struct wakealign *w, const int16_t *pcm, long n, long t, float *out)
++{
++    float re[FFT_N], im[FFT_N], fb[MAXMEL]; double mean = 0;
++    long start = t * w->fshift + w->fshift / 2 - w->flen / 2;
++    for (int i = 0; i < w->flen; i++) {
++        long j = start + i;
++        if (j < 0) j = -j - 1;
++        if (j >= n) j = 2 * n - 1 - j;
++        if (j < 0) j = 0;
++        re[i] = pcm[j]; mean += re[i];
++    }
++    mean /= w->flen;
++    for (int i = 0; i < w->flen; i++) re[i] -= (float)mean;
++    for (int i = w->flen - 1; i > 0; i--) re[i] -= w->preemph * re[i - 1];
++    re[0] -= w->preemph * re[0];
++    for (int i = 0; i < FFT_N; i++) { re[i] = i < w->flen ? re[i] * w->win[i] : 0; im[i] = 0; }
++    fft(w, re, im);
++    for (int b = 0; b < w->nmel; b++) {
++        double e = 0;
++        for (int i = 0; i < FFT_N / 2; i++) if (w->banks[b][i] > 0) e += w->banks[b][i] * ((double)re[i] * re[i] + (double)im[i] * im[i]);
++        fb[b] = logf(e > 1.1920929e-07 ? (float)e : 1.1920929e-07f);
++    }
++    for (int k = 0; k < w->ncep; k++) {
++        float c = 0;
++        for (int j = 0; j < w->nmel; j++) c += w->dct[k][j] * fb[j];
++        out[k] = c * w->lift[k];
++    }
++}
++
++static float gmm_loglike(const struct wakealign *w, int p, const float *x)
++{
++    float best = -INFINITY, acc = 0;
++    int a = w->goff[p], b = w->goff[p + 1];
++    float ll[512]; int n = 0;
++    for (int g = a; g < b && n < 512; g++, n++) {
++        const float *m = w->mi + (size_t)g * w->dim, *v = w->iv + (size_t)g * w->dim;
++        float s = w->gconst[g];
++        for (int d = 0; d < w->dim; d++) s += x[d] * (m[d] - 0.5f * x[d] * v[d]);
++        ll[n] = s; if (s > best) best = s;
++    }
++    for (int i = 0; i < n; i++) acc += expf(ll[i] - best);
++    return best + logf(acc);
++}
++
++uint64_t wakealign_space(const struct wakealign *w) { return w->dim == WAKEALIGN_ADIM ? w->space : 0; }
++
++/* the window's statistics into ad (walign.py Adapt.add): along the path, each frame's Gaussian posteriors in its pdf
++ * (on the features as aligned, fx), summed per frame before they go in: K_i += (sum post mi_i) [x; 1], G_i +=
++ * (sum post iv_i) [x; 1] [x; 1]', beta += sum post, x the features as they came (feat) */
++static void accumulate(const struct wakealign *w, const float *feat, const float *fx, const short *path, long T, struct wakealign_adapt *ad)
++{
++    const int D = WAKEALIGN_ADIM;
++    for (int i = 0; i < D; i++) {
++        for (int j = 0; j <= D; j++) { ad->k[i][j] *= WAKEALIGN_FORGET; for (int l = j; l <= D; l++) ad->g[i][j][l] *= WAKEALIGN_FORGET; }
++    }
++    ad->beta *= WAKEALIGN_FORGET;
++    for (long t = 0; t < T; t++) {
++        int p = w->pdf[path[t]], a = w->goff[p], b = w->goff[p + 1];
++        const float *x = fx + t * D; float ll[512], best = -INFINITY, sum = 0;
++        for (int g = a; g < b; g++) {
++            const float *m = w->mi + (size_t)g * D, *v = w->iv + (size_t)g * D; float s = w->gconst[g];
++            for (int d = 0; d < D; d++) s += x[d] * (m[d] - 0.5f * x[d] * v[d]);
++            ll[g - a] = s; if (s > best) best = s;
++        }
++        for (int g = 0; g < b - a; g++) { ll[g] = expf(ll[g] - best); sum += ll[g]; }
++        double sk[WAKEALIGN_ADIM] = { 0 }, si[WAKEALIGN_ADIM] = { 0 }, sb = 0, xi[WAKEALIGN_ADIM + 1];
++        for (int g = 0; g < b - a; g++) {
++            double post = ll[g] / sum;
++            if (post <= 1e-3) continue;
++            const float *m = w->mi + (size_t)(a + g) * D, *v = w->iv + (size_t)(a + g) * D;
++            for (int d = 0; d < D; d++) { sk[d] += post * m[d]; si[d] += post * v[d]; }
++            sb += post;
++        }
++        for (int d = 0; d < D; d++) xi[d] = feat[t * D + d];
++        xi[D] = 1;
++        for (int i = 0; i < D; i++)
++            for (int j = 0; j <= D; j++) {
++                ad->k[i][j] += sk[i] * xi[j];
++                double f = si[i] * xi[j];
++                for (int l = j; l <= D; l++) ad->g[i][j][l] += f * xi[l];      /* G_i is symmetric: its upper half */
++            }
++        ad->beta += sb;
++    }
++    ad->requests++;
++}
++
++static int invert(const double *a, double *inv, int n)   /* Gauss-Jordan with partial pivoting; 0: singular */
++{
++    double m[(WAKEALIGN_ADIM + 1) * (WAKEALIGN_ADIM + 1)];
++    memcpy(m, a, sizeof(double) * n * n);
++    for (int i = 0; i < n * n; i++) inv[i] = i / n == i % n;
++    for (int c = 0; c < n; c++) {
++        int piv = c;
++        for (int r = c + 1; r < n; r++) if (fabs(m[r * n + c]) > fabs(m[piv * n + c])) piv = r;
++        if (fabs(m[piv * n + c]) < 1e-300) return 0;
++        if (piv != c) for (int k = 0; k < n; k++) {
++            double t = m[c * n + k]; m[c * n + k] = m[piv * n + k]; m[piv * n + k] = t;
++            t = inv[c * n + k]; inv[c * n + k] = inv[piv * n + k]; inv[piv * n + k] = t;
++        }
++        double d = m[c * n + c];
++        for (int k = 0; k < n; k++) { m[c * n + k] /= d; inv[c * n + k] /= d; }
++        for (int r = 0; r < n; r++) {
++            if (r == c || m[r * n + c] == 0) continue;
++            double f = m[r * n + c];
++            for (int k = 0; k < n; k++) { m[r * n + k] -= f * m[c * n + k]; inv[r * n + k] -= f * inv[c * n + k]; }
++        }
++    }
++    return 1;
++}
++
++int wakealign_estimate(struct wakealign_adapt *ad)
++{
++    enum { D = WAKEALIGN_ADIM, E = WAKEALIGN_ADIM + 1 };
++    if (ad->requests < WAKEALIGN_ADAPT_MIN) { ad->have = 0; return 0; }
++    static double ginv[D][E * E], W[D][E], A[D * D], Ai[D * D], tmp[E * E];   /* one estimate at a time (main.c's worker) */
++    for (int i = 0; i < D; i++) {
++        for (int j = 0; j < E; j++) for (int l = 0; l < E; l++) tmp[j * E + l] = (j <= l ? ad->g[i][j][l] : ad->g[i][l][j]) + (j == l ? 1e-6 : 0);
++        if (!invert(tmp, ginv[i], E)) return 0;
++    }
++    for (int i = 0; i < D; i++) for (int j = 0; j < E; j++) W[i][j] = ad->have ? ad->xform[i][j] : (double)(i == j);
++    for (int it = 0; it < 10; it++) {
++        /* A^-1 inverted afresh each round, between rows kept by Sherman-Morrison (row i of A changes by d: A^-1 -=
++         * A^-1 e_i d' A^-1 / (1 + d' A^-1 e_i)): 10 inversions rather than 400 (0.4 s a request under qemu-arm) */
++        for (int r = 0; r < D; r++) for (int q = 0; q < D; q++) A[r * D + q] = W[r][q];
++        if (!invert(A, Ai, D)) return 0;
++        for (int i = 0; i < D; i++) {
++            double c[E], gc[E], gk[E], e1 = 0, e2 = 0, d[D], u[D], v[D];
++            for (int j = 0; j < D; j++) c[j] = Ai[j * D + i];          /* the cofactor row, up to det(A) (it cancels) */
++            c[D] = 0;
++            for (int j = 0; j < E; j++) {
++                gc[j] = gk[j] = 0;
++                for (int l = 0; l < E; l++) { gc[j] += ginv[i][j * E + l] * c[l]; gk[j] += ginv[i][j * E + l] * ad->k[i][l]; }
++            }
++            for (int j = 0; j < E; j++) { e1 += c[j] * gc[j]; e2 += c[j] * gk[j]; }
++            double disc = e2 * e2 + 4 * e1 * ad->beta;
++            if (!(e1 > 0) || !(disc >= 0)) return 0;
++            double alpha = (-e2 + sqrt(disc)) / (2 * e1);
++            for (int j = 0; j < E; j++) {
++                double nv = 0;
++                for (int l = 0; l < E; l++) nv += (alpha * c[l] + ad->k[i][l]) * ginv[i][l * E + j];
++                if (j < D) d[j] = nv - W[i][j];
++                W[i][j] = nv;
++            }
++            double den = 1;
++            for (int q = 0; q < D; q++) { u[q] = Ai[q * D + i]; v[q] = 0; }    /* u = A^-1 e_i, v' = d' A^-1 */
++            for (int q = 0; q < D; q++) for (int r = 0; r < D; r++) v[q] += d[r] * Ai[r * D + q];
++            for (int r = 0; r < D; r++) den += d[r] * u[r];
++            if (fabs(den) < 1e-12) return 0;
++            for (int r = 0; r < D; r++) for (int q = 0; q < D; q++) Ai[r * D + q] -= u[r] * v[q] / den;
++        }
++    }
++    for (int i = 0; i < D; i++) for (int j = 0; j < E; j++) if (!isfinite(W[i][j])) return 0;
++    for (int i = 0; i < D; i++) for (int j = 0; j < E; j++) ad->xform[i][j] = (float)W[i][j];
++    ad->have = 1;
++    return 1;
++}
++
++#define ADAPT_MAGIC "HMWF\1\0\0\0"
++int wakealign_adapt_save(const struct wakealign_adapt *ad, const char *path)
++{
++    size_t n = 8 + sizeof *ad; unsigned char *b = malloc(n);
++    if (!b) return -1;
++    memcpy(b, ADAPT_MAGIC, 8); memcpy(b + 8, ad, sizeof *ad);   /* the struct as this build lays it out: the same build reads it */
++    int r = statefile_write(path, 0600, b, n);
++    free(b);
++    return r;
++}
++
++int wakealign_adapt_load(struct wakealign_adapt *ad, const char *path)
++{
++    FILE *f = fopen(path, "rb"); char magic[8]; uint64_t space = ad->space;
++    if (!f) return -1;
++    int ok = fread(magic, 1, 8, f) == 8 && !memcmp(magic, ADAPT_MAGIC, 8) && fread(ad, sizeof *ad, 1, f) == 1 && fgetc(f) == EOF
++             && ad->space == space && ad->requests >= 0 && isfinite(ad->beta);
++    fclose(f);
++    if (!ok) { memset(ad, 0, sizeof *ad); ad->space = space; return -1; }
++    return 0;
++}
++
++long wakealign_end(const struct wakealign *w, const int16_t *pcm, size_t len) { return wakealign_end_adapt(w, pcm, len, NULL, NULL); }
++
++long wakealign_end_adapt(const struct wakealign *w, const int16_t *pcm, size_t len, const struct wakealign_adapt *use, struct wakealign_adapt *add)
++{
++    long n = (long)len, T = (n + w->fshift / 2) / w->fshift;
++    int C = w->ncep, ctx = w->lctx + 1 + w->rctx, S = w->nstates;
++    if (T < ctx + 2) return -1;
++    float *cep = malloc(sizeof(float) * T * C), *feat = malloc(sizeof(float) * T * w->dim), *delta = malloc(sizeof(float) * S * 2);
++    float *ll = malloc(sizeof(float) * w->npdf), *orig = NULL; short *back = malloc(sizeof(short) * T * S), *path = NULL;
++    long result = -1;
++    if (!cep || !feat || !delta || !ll || !back) goto out;
++    double mean[MAXCEP] = { 0 };
++    for (long t = 0; t < T; t++) { mfcc(w, pcm, n, t, cep + t * C); for (int k = 0; k < C; k++) mean[k] += cep[t * C + k]; }
++    for (long t = 0; t < T; t++) for (int k = 0; k < C; k++) cep[t * C + k] -= (float)(mean[k] / T);     /* CMN over the window */
++    for (long t = 0; t < T; t++) {                  /* splice (edges repeated), LDA */
++        float sp[MAXCEP * 16];
++        for (int c = 0; c < ctx; c++) {
++            long u = t + c - w->lctx; u = u < 0 ? 0 : u >= T ? T - 1 : u;
++            memcpy(sp + c * C, cep + u * C, sizeof(float) * C);
++        }
++        for (int r = 0; r < w->dim; r++) {
++            float s = 0; const float *row = w->lda + (size_t)r * w->lda_cols;
++            for (int c = 0; c < w->lda_cols; c++) s += row[c] * sp[c];
++            feat[t * w->dim + r] = s;
++        }
++    }
++    int adapt = w->dim == WAKEALIGN_ADIM && ((use && use->have && use->space == w->space) || (add && add->space == w->space));
++    /* orig: the features as they came, for add's statistics */
++    if (adapt && add && add->space == w->space) {
++        if (!(orig = malloc(sizeof(float) * T * w->dim))) goto out;
++        memcpy(orig, feat, sizeof(float) * T * w->dim);
++    }
++    if (adapt && use && use->have && use->space == w->space)
++        for (long t = 0; t < T; t++) {              /* fMLLR: x <- W [x; 1] */
++            float x[WAKEALIGN_ADIM], *f = feat + t * w->dim;
++            memcpy(x, f, sizeof x);
++            for (int i = 0; i < WAKEALIGN_ADIM; i++) {
++                float v = use->xform[i][WAKEALIGN_ADIM];
++                for (int j = 0; j < WAKEALIGN_ADIM; j++) v += use->xform[i][j] * x[j];
++                f[i] = v;
++            }
++        }
++    float *cur = delta, *nxt = delta + S;
++    for (int s = 0; s < S; s++) cur[s] = -INFINITY;
++    for (int p = 0; p < w->npdf; p++) ll[p] = NAN;
++    for (int i = 0; i < w->nentry; i++) {
++        int s = w->estate[i];
++        if (isnan(ll[w->pdf[s]])) ll[w->pdf[s]] = gmm_loglike(w, w->pdf[s], feat);
++        float v = w->ew[i] + w->ascale * ll[w->pdf[s]];
++        if (v > cur[s]) cur[s] = v;
++    }
++    for (long t = 1; t < T; t++) {
++        for (int p = 0; p < w->npdf; p++) ll[p] = NAN;
++        for (int d = 0; d < S; d++) {
++            float best = -INFINITY; int arg = -1;
++            for (int k = w->poff[d]; k < w->poff[d + 1]; k++) {
++                float v = cur[w->psrc[k]] + w->pw[k];
++                if (v > best) { best = v; arg = w->psrc[k]; }
++            }
++            back[t * S + d] = (short)arg;
++            if (arg < 0) { nxt[d] = -INFINITY; continue; }
++            int p = w->pdf[d];
++            if (isnan(ll[p])) ll[p] = gmm_loglike(w, p, feat + t * w->dim);
++            nxt[d] = best + w->ascale * ll[p];
++        }
++        float *tmp = cur; cur = nxt; nxt = tmp;
++    }
++    int s = -1; float best = -INFINITY;
++    for (int d = 0; d < S; d++) if (cur[d] + w->final[d] > best) { best = cur[d] + w->final[d]; s = d; }
++    if (s < 0) goto out;
++    path = malloc(sizeof(short) * T);
++    if (!path) goto out;
++    for (long t = T - 1; t >= 0; t--) {             /* back through the path */
++        path[t] = (short)s;
++        if (t > 0) s = back[t * S + s];
++        if (s < 0) goto out;
++    }
++    long tw = -1;
++    for (long t = T - 1; t >= 0 && tw < 0; t--)      /* the last frame in the word's last phone */
++        for (int i = 0; i < w->nlast; i++) if (w->last[i] == path[t]) { tw = t; break; }
++    if (tw >= 0) {
++        /* a pause after it: the replay from its middle.  Where the word runs into silence the end comes early (its
++         * last vowel fading, a room's reverb, as silence: the corpus's 1637 such requests 40-70 ms before MFA's end,
++         * the speaker adaptation took half of it), and anywhere in a pause is right */
++        long t = tw + 1;
++        while (t < T && w->sil[path[t]]) t++;
++        if (t - tw - 1 >= PAUSE_MIN) result = (tw + 1 + (t - tw - 1) / 2) * w->fshift;
++        else result = pause_after(pcm, n, (tw + 1) * w->fshift, w->fshift);
++    }
++    if (orig) accumulate(w, orig, feat, path, T, add);
++out:
++    free(cep); free(feat); free(delta); free(ll); free(back); free(orig); free(path);
++    return result > n ? n : result;
++}
+diff --git a/echod/internal/lib/wakealign/wakealign.go b/echod/internal/lib/wakealign/wakealign.go
+new file mode 100644
+index 0000000..1ad2193
+--- /dev/null
++++ b/echod/internal/lib/wakealign/wakealign.go
+@@ -0,0 +1,117 @@
++//go:build cgo
++
++// The wake word aligner of echo-dot-assist (hassmic, MIT: LICENSE.echo-dot-assist; wakealign.c and
++// wakealign.h as they are there, at e3253ba): where a wake word really ends, found by aligning its phones to the audio
++// with a cut-down Montreal Forced Aligner model, in the 2 s around where Amazon's engine said it ended, and where the
++// request after it starts (in a pause after the word, its middle). Its models are hassmic's (<word>-<locale>.wa and the
++// <acoustic model>.was beside them, CC BY 4.0, from MFA's pretrained models); on an Echo Show with hassmic installed
++// they are in /system/hassmic. Measured there on 4586 requests: Amazon's end alone is right 42 % of the time, this 74 %
++// (echo-dot-assist docs/wake-word-end.md).
++package wakealign
++
++/*
++#cgo CFLAGS: -O2 -std=gnu11
++#cgo LDFLAGS: -lm
++#include <stdlib.h>
++#include "wakealign.h"
++*/
++import "C"
++
++import (
++	"errors"
++	"unsafe"
++)
++
++const (
++	// Before and After are the window around Amazon's end, in 16 kHz samples: 1.5 s before it, 0.5 s after.
++	Before = C.WAKEALIGN_BEFORE
++	After  = C.WAKEALIGN_AFTER
++	// AdaptMin is how many requests the speaker adaptation needs before it is used.
++	AdaptMin = C.WAKEALIGN_ADAPT_MIN
++)
++
++// Model is one wake word's aligner in one spoken language. Safe to read from one alignment at a time.
++type Model struct{ p *C.struct_wakealign }
++
++// Load reads a .wa and the .was it names beside it.
++func Load(path string) (*Model, error) {
++	cp := C.CString(path)
++	defer C.free(unsafe.Pointer(cp))
++	p := C.wakealign_load(cp)
++	if p == nil {
++		return nil, errors.New("wakealign: cannot load " + path)
++	}
++	return &Model{p: p}, nil
++}
++
++// Close frees it.
++func (m *Model) Close() {
++	if m != nil && m.p != nil {
++		C.wakealign_free(m.p)
++		m.p = nil
++	}
++}
++
++// Space is the feature space its speaker adaptation belongs to (one per acoustic model).
++func (m *Model) Space() uint64 { return uint64(C.wakealign_space(m.p)) }
++
++// End is the sample in pcm (16 kHz mono) where the request after the word starts, -1 when nothing aligned. use, when
++// it has a transform, aligns through it; add, when not nil, takes this window's statistics.
++func (m *Model) End(pcm []int16, use, add *Adapt) int {
++	if len(pcm) == 0 {
++		return -1
++	}
++	var u, a *C.struct_wakealign_adapt
++	if use != nil {
++		u = use.p
++	}
++	if add != nil {
++		a = add.p
++	}
++	return int(C.wakealign_end_adapt(m.p, (*C.int16_t)(unsafe.Pointer(&pcm[0])), C.size_t(len(pcm)), u, a))
++}
++
++// Adapt is one household's speaker adaptation in one feature space (about 0.5 MB, in C memory).
++type Adapt struct{ p *C.struct_wakealign_adapt }
++
++// NewAdapt makes an empty one for space.
++func NewAdapt(space uint64) *Adapt {
++	p := (*C.struct_wakealign_adapt)(C.calloc(1, C.sizeof_struct_wakealign_adapt))
++	p.space = C.uint64_t(space)
++	return &Adapt{p: p}
++}
++
++// Free releases it.
++func (a *Adapt) Free() {
++	if a != nil && a.p != nil {
++		C.free(unsafe.Pointer(a.p))
++		a.p = nil
++	}
++}
++
++// Have is whether it holds a transform to align through; Requests how many requests it learnt from.
++func (a *Adapt) Have() bool    { return a.p.have != 0 }
++func (a *Adapt) Requests() int { return int(a.p.requests) }
++
++// Estimate makes the transform from what it learnt; true when it did.
++func (a *Adapt) Estimate() bool { return C.wakealign_estimate(a.p) == 1 }
++
++// Load reads what was saved for its space; an error for a missing file, another space or a damaged one.
++func (a *Adapt) Load(path string) error {
++	cp := C.CString(path)
++	defer C.free(unsafe.Pointer(cp))
++	if C.wakealign_adapt_load(a.p, cp) != 0 {
++		return errors.New("wakealign: no speaker adaptation in " + path)
++	}
++	return nil
++}
++
++// Save writes it (a temporary file, fsync, rename).
++func (a *Adapt) Save(path string) error {
++	cp := C.CString(path)
++	defer C.free(unsafe.Pointer(cp))
++	if C.wakealign_adapt_save(a.p, cp) != 0 {
++		return errors.New("wakealign: cannot save " + path)
++	}
++	return nil
++}
+diff --git a/echod/internal/lib/wakealign/wakealign.h b/echod/internal/lib/wakealign/wakealign.h
+new file mode 100644
+index 0000000..d8dcf16
+--- /dev/null
++++ b/echod/internal/lib/wakealign/wakealign.h
+@@ -0,0 +1,78 @@
++/* Where the wake word ends, by aligning its phones to the audio (issues #72, #79; main.c word_tail_end).
++ *
++ * Pryon's end is where it was sure, not where the word ends, and how far off it is depends on the model: against the
++ * end that the Montreal Forced Aligner (MFA 3.4.3, german_mfa) finds with the whole sentence known, 220 German requests
++ * (OmniVoice, two voices, a room; stock Pryon under qemu, 2026-10-29): Alexa ~100 ms before it, Computer 25 ms before,
++ * Amazon at it, Echo 75 ms and Ziggy 20 ms after it, so a replay from there loses the command's start.  The level of
++ * the audio cannot tell the word's last syllable from the command's first (wordtail.h), nor can rules on its spectrum
++ * for words other than Alexa.  Within 40 ms of that end (or in the pause after it): Pryon's end 80 of 220, wordtail.c's
++ * rule (the release's) about as many, this 158.
++ *
++ * What this does is MFA's first pass with only the wake word known: the word's phones (their triphones from MFA's
++ * decision tree, the first after silence or at the start, the last before silence or straight into the rest) between
++ * optional silences, then "spn" (MFA's model for unknown speech) for whatever follows, Viterbi with Kaldi's scales.
++ * Features as the model was trained: Kaldi's MFCC (13 of 23 mel bins, 20-7800 Hz, pre-emphasis 0.97, Povey window,
++ * lifter 22), the mean taken out (over the window: MFA's per-speaker mean or a long-term one made no difference),
++ * 7 frames spliced, the model's LDA to 40.  The models (.wa, one per wake word and language spoken, main.c
++ * align_resolve) are cut out of MFA's acoustic models offline (tools/wakealign/): ~40 of its ~6000 GMMs, each cut to
++ * its 16 heaviest Gaussians, in float16 (as many right as all of them in float32; 12: 153), kept once per acoustic
++ * model in a .was the words of that model share (1.5-3 KB a word, 0.3-0.8 MB a .was; a file a word was 6.6 MB in
++ * all, now 2.5 MB, the ends the same in all 496 of a check).  On the same
++ * clips this gives MFA's word end in 71 of 77, within 40 ms in all.  The window: 1.5 s before Pryon's end to 0.5 s
++ * after it (the wait wordtail.c had; 0.3 s after: 140 of 220).
++ *
++ * The language is the speakers', not the wake word's: 75 English requests in two German voices (OmniVoice), the
++ * firmware's en-US Pryon (which ends 205 ms after the word for Alexa, 70 for Computer and Echo): 23 right with
++ * english_mfa, 48 with german_mfa (release's rule 18).  Tried and dropped: a phone loop after the word instead of spn,
++ * with MFA's phone bigram and the first phone in context (151-161 of 220, at seven times the size).  Speaker
++ * adaptation (below) on top: 163 of 220, 53 of 75, learnt request by request.
++ *
++ * On the speech corpus (testdata/corpus: 30 OmniVoice designed voices, de/en/fr/es; tools/wakealign/corpus_eval.py, a
++ * room, stock Pryon under qemu or microWakeWord, each voice a household learning as it goes; 2026-10-29) the word
++ * ran into a pause early (40-70 ms before MFA's end, its last vowel and the reverb as silence), so a pause after the
++ * word now has the replay from its middle: the aligned silence's, or one at the room's floor (wakealign.c
++ * pause_after).  Right of 4586: Pryon's end 42 %, the release 47 %, the aligner alone 55 %, adapted 74 % (63 %
++ * without the pauses; with a pause 90 %, the word alone 85 %, said in one breath 64 %, "stop" 80 %; de 75, en 73,
++ * fr 79, es 79 %). */
++#ifndef WAKEALIGN_H
++#define WAKEALIGN_H
++#include <stddef.h>
++#include <stdint.h>
++
++#define WAKEALIGN_BEFORE 24000          /* samples before Pryon's end the window starts: 1.5 s */
++#define WAKEALIGN_AFTER 8000            /* and after it, where it ends: 0.5 s */
++
++struct wakealign;
++
++/* NULL (and why on stderr) if the file is missing or not one */
++struct wakealign *wakealign_load(const char *path);
++void wakealign_free(struct wakealign *wa);
++/* pcm: n samples at 16 kHz.  Returns the sample (0 .. n) where the word ends, -1 if no alignment came out */
++long wakealign_end(const struct wakealign *wa, const int16_t *pcm, size_t n);
++
++/* Speaker adaptation (fMLLR; Gales 1998, Kaldi's fmllr-diag-gmm.cc): what a household's requests say about its
++ * voices, room and microphone in one model's feature space (every word of one language shares it), and the transform
++ * of the features estimated from it.  On the 220 German requests, each estimated from the other requests of the same
++ * voice: 158 right -> 166 (from 5), 169 (from 20).  A request counts FORGET of the one after it (~50 remembered); the
++ * transform comes in from ADAPT_MIN requests on.  tools/wakealign/walign.py Adapt is the reference */
++#define WAKEALIGN_ADIM 40
++#define WAKEALIGN_FORGET 0.98
++#define WAKEALIGN_ADAPT_MIN 5
++struct wakealign_adapt {
++    uint64_t space;                     /* wakealign_space() of the models it is for */
++    int requests, have;                 /* requests in; have: xform holds a transform */
++    double beta, k[WAKEALIGN_ADIM][WAKEALIGN_ADIM + 1], g[WAKEALIGN_ADIM][WAKEALIGN_ADIM + 1][WAKEALIGN_ADIM + 1];  /* g: upper half */
++    float xform[WAKEALIGN_ADIM][WAKEALIGN_ADIM + 1];
++};
++/* the feature space a model's statistics belong to (its LDA's hash; 0: one adaptation cannot be used with) */
++uint64_t wakealign_space(const struct wakealign *wa);
++/* as wakealign_end, the features through use->xform when use->have; add: this window's statistics go into it (its
++ * space must be the model's).  Either may be NULL */
++long wakealign_end_adapt(const struct wakealign *wa, const int16_t *pcm, size_t n, const struct wakealign_adapt *use,
++                         struct wakealign_adapt *add);
++/* the transform from add's statistics (10 rounds from the last one); 1: estimated, 0: too few requests or no solution */
++int wakealign_estimate(struct wakealign_adapt *ad);
++/* a household's statistics on the flash and back (statefile.c); 0 / -1, or the wrong space or file */
++int wakealign_adapt_save(const struct wakealign_adapt *ad, const char *path);
++int wakealign_adapt_load(struct wakealign_adapt *ad, const char *path);
++#endif
+diff --git a/echod/internal/lib/wakealign/wakealign_test.go b/echod/internal/lib/wakealign/wakealign_test.go
+new file mode 100644
+index 0000000..cfd4739
+--- /dev/null
++++ b/echod/internal/lib/wakealign/wakealign_test.go
+@@ -0,0 +1,58 @@
++//go:build cgo
++
++package wakealign
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestLoadMissing(t *testing.T) {
++	if _, err := Load(filepath.Join(t.TempDir(), "alexa-en-US.wa")); err == nil {
++		t.Fatal("a missing model loaded")
++	}
++}
++
++func TestAdaptRoundTrip(t *testing.T) {
++	a := NewAdapt(0x1234)
++	defer a.Free()
++	if a.Have() || a.Requests() != 0 || a.Estimate() {
++		t.Fatal("an empty adaptation claims a transform")
++	}
++	p := filepath.Join(t.TempDir(), "wakealign-1234.adapt")
++	if err := a.Save(p); err != nil {
++		t.Fatal(err)
++	}
++	b := NewAdapt(0x1234)
++	defer b.Free()
++	if err := b.Load(p); err != nil {
++		t.Fatal(err)
++	}
++	other := NewAdapt(0x9999)
++	defer other.Free()
++	if other.Load(p) == nil {
++		t.Fatal("another space's statistics were taken")
++	}
++}
++
++// With hassmic's models at hand (WAKEALIGN_MODELS, a folder with alexa-en-US.wa and english_mfa.was), a word alone
++// aligns, and silence finds nothing.
++func TestAlignWithModels(t *testing.T) {
++	dir := os.Getenv("WAKEALIGN_MODELS")
++	if dir == "" {
++		t.Skip("WAKEALIGN_MODELS not set")
++	}
++	m, err := Load(filepath.Join(dir, "alexa-en-US.wa"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer m.Close()
++	if m.Space() == 0 {
++		t.Fatal("no feature space")
++	}
++	silence := make([]int16, Before+After)
++	if e := m.End(silence, nil, nil); e > len(silence) {
++		t.Fatalf("end %d past the window", e)
++	}
++}

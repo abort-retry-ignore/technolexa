@@ -1,0 +1,62 @@
+# technolexa
+
+The real [TECHO5](https://github.com/HuskerMinion/techo5) Panel running on an Echo's own Fire OS. It uses **Amazon's microphone processing and Amazon's wake word engine**, both from the device's own firmware. TECHO5 does everything else: screens, the Home Assistant voice satellite (ESPHome API), timers, alarms, announcements and Sendspin music.
+
+**Status (2026-12-02):** in daily use on one **Echo Show 5 (1st gen, `checkers`)**, Fire OS 6574.1 build 8149, under [echo-dot-assist](https://github.com/Gamer92000/echo-dot-assist) (hassmic). No other model has been tried; see [docs/other-echos.md](docs/other-echos.md).
+
+> Not affiliated with Amazon, TECHO5 or echo-dot-assist. Alexa and Echo are trademarks of Amazon. This repository contains **no Amazon code, firmware, models or calibration data**: the patched TECHO5 loads Amazon's libraries and models at run time from the device's own `/system`.
+
+**AI agents: read [AGENTS.md](AGENTS.md) first.**
+
+## Why
+
+| Approach | Microphone processing | Wake word |
+|---|---|---|
+| Stock Echo | Amazon's (`libasp`: beamforming, echo cancellation) | Amazon's (`libpryon`), then cloud verification |
+| TECHO5 on Linux | TECHO5's own | microWakeWord |
+| [FrankenASP](https://github.com/dmit2k/frankenasp-v3) on TECHO5 Linux | Amazon's, run from the owner's firmware | microWakeWord |
+| echo-dot-assist (hassmic) on Fire OS | Amazon's | Amazon's, on the device |
+| **technolexa** | **Amazon's** (Fire OS's `VOICE_RECOGNITION` source) | **Amazon's**, on the device, inside TECHO5 |
+
+Evidence so far, all small samples:
+- **Wake word, same audio:** a TECHO5 Linux Show 5 was scored by both engines over 25.7 hours. Amazon's Alexa models caught 13–14 of 16 real "Alexa" wakes; microWakeWord caught 7 of 16 at threshold 0.99.
+- **Microphone processing, music playing:** FrankenASP's Show 8 test moved microWakeWord from 22/60 to 54/60 wakes with Amazon's processing.
+- **The Dots:** our Echo Dots on hassmic have both Amazon pieces and almost never wake by mistake.
+
+## How it fits together
+
+| Layer | Owns |
+|---|---|
+| Fire OS (stock system image) | Microphones → Amazon's processing in the audio HAL → the `VOICE_RECOGNITION` capture source; the speaker path (which is the echo canceller's reference); `/system/lib/libpryon.so` and the wake word models in `/system/local/models/keyword/` |
+| echo-dot-assist (hassmic) | Root, Alexa's apps disabled, the firewall (egress lock) and its watcher. Its own voice satellite is **off**: Fire OS gives the processed audio to one recorder only |
+| TECHO5 Panel (`app.techo5.panel`) | Upstream TECHO5 daemon (`echod`) inside upstream techo5-panel's APK, built for Android 7.1 with the patches here. Everything a TECHO5 device does, plus a Pryon wake word backend |
+| `device/hostwatch.sh` | The root duties hassmic's satellite did besides voice: clock from Home Assistant, Wi-Fi watch, Amazon's late daemons, firewall double check |
+
+Details: [docs/architecture.md](docs/architecture.md).
+
+## Repository
+
+| Path | What |
+|---|---|
+| `build.sh`, `upstream.json`, `fetch-models.py` | Reproducible APK build: upstream techo5 + techo5-panel at pinned tag/commit pairs, `patches/` applied with `git am`, upstream's own `tools/build-apk.sh` |
+| `patches/techo5-panel/` | Android 7.1 (API 25) support: build level, guarded API-26 calls, direct-boot-aware Home |
+| `patches/techo5/` | 0001: Amazon's wake word engine (Pryon) as a TECHO5 wake backend. 0002: echo-dot-assist's word aligner, so the request starts where "Alexa" ends. 0003: Amazon's natural turn taking, **logged only** (research) |
+| `device/` | `hostwatch.sh`, its config example and the hassmic hook that starts it |
+| `tools/ntt_probe.c` | Research tool: Amazon's natural turn taking outside Alexa |
+| `docs/` | [install](docs/install.md), [architecture](docs/architecture.md), [gotchas](docs/gotchas.md), [updating](docs/updating.md), [rollback](docs/rollback.md), [turn taking](docs/turn-taking.md), [other Echos](docs/other-echos.md) |
+
+## Quick start
+
+1. An Echo Show 5 1st gen on stock Fire OS with echo-dot-assist installed, following its own instructions.
+2. `./build.sh` on a Linux PC → `~/.cache/technolexa/out/techo5-panel-fireos-<version>.apk`.
+3. Follow [docs/install.md](docs/install.md).
+
+## Credits
+
+- **TECHO5 and techo5-panel** by HuskerMinion (MIT): everything you see and hear.
+- **echo-dot-assist (hassmic)** by Gamer92000 (MIT): rooted Fire OS, the lockdown, the Pryon research, and the wake word aligner in patch 0002.
+- **FrankenASP-v3** by dmit2k (MIT): Amazon's microphone processing on TECHO5 Linux.
+
+## License
+
+MIT ([LICENSE](LICENSE)). The patches change MIT-licensed upstream projects. Patch 0002 carries echo-dot-assist's `wakealign.c/.h` unchanged, with that project's licence inside the patch.

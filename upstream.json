@@ -1,0 +1,6 @@
+{
+  "techo5": {"repository": "HuskerMinion/techo5", "tag": "v1.6.57", "commit": "c97421e666b9d4f4721eddb3aba0ec8486743e80"},
+  "techo5-panel": {"repository": "HuskerMinion/techo5-panel", "tag": "v0.1.470628", "commit": "8e152a96d8ede1e62dcd0e832953c3c36e56b5e7"},
+  "go": "1.27.3",
+  "ndk": "28.2.13676358"
+}

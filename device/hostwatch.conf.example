@@ -1,0 +1,7 @@
+# /data/local/technolexa/hostwatch.conf (root:root 644), sourced by hostwatch.sh. Copy, fill in, install.
+# Home Assistant for the clock, "<address>:<port>", tried in order. HA_LAN is the one a power cut needs: the Echo
+# then starts days behind and a Tailscale node on it cannot connect until the clock is right. If HA's host has a
+# firewall, let the Echo's address in to this port.
+HA_LAN=192.0.2.10:8123
+# Optional, tried first: HA through a tunnel on the Echo, e.g. a Tailscale node forwarding a loopback port.
+HA_TAILNET=

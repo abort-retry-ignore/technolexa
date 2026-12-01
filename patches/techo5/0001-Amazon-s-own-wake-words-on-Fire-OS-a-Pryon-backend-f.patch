@@ -1,0 +1,503 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: technolexa <build@localhost>
+Date: Tue, 01 Dec 2026 00:02:34 +0000
+Subject: [PATCH 1/3] Amazon's own wake words on Fire OS: a Pryon backend for
+ the firmware's model sets
+
+TECHO5 Panel on an Echo still running Fire OS (Echo Show 5, checkers, API 25)
+can run the firmware's own wake word engine, /system/lib/libpryon.so, on the
+audio Fire OS's front end has already beamformed and echo cancelled.
+
+lib/wake: KindPryon; Firmware() lists /system/local/models/keyword/en-US/
+{ALEXA,ECHO,COMPUTER,AMAZON}/pryon.manifest as amazon_* models, phrase
+"<Word> (Amazon)", only in a build that can run them (android && arm && cgo),
+never cache.
+
+feature/detect: pryon_android.go loads the library with dlopen when the first
+such word is chosen (it runs as the app's user; checked 2026-12-01), one model
+set and spotter decoder per word, results queued in C from the library's
+threads and taken in feed: accept = 1, near miss = NearMiss. Elsewhere
+newPryonBackend says it is not part of the build. API and result layout as
+recovered by echo-dot-assist (MIT, src/include/pryon_api.h).
+---
+ echod/internal/feature/detect/backends.go     |   3 +
+ .../internal/feature/detect/pryon_android.go  | 291 ++++++++++++++++++
+ echod/internal/feature/detect/pryon_other.go  |  11 +
+ echod/internal/lib/wake/cache.go              |   2 +-
+ echod/internal/lib/wake/firmware.go           |  52 ++++
+ echod/internal/lib/wake/firmware_none.go      |   6 +
+ echod/internal/lib/wake/firmware_pryon.go     |   6 +
+ echod/internal/lib/wake/models.go             |  11 +-
+ 8 files changed, 379 insertions(+), 3 deletions(-)
+ create mode 100644 echod/internal/feature/detect/pryon_android.go
+ create mode 100644 echod/internal/feature/detect/pryon_other.go
+ create mode 100644 echod/internal/lib/wake/firmware.go
+ create mode 100644 echod/internal/lib/wake/firmware_none.go
+ create mode 100644 echod/internal/lib/wake/firmware_pryon.go
+
+diff --git a/echod/internal/feature/detect/backends.go b/echod/internal/feature/detect/backends.go
+index ca0710c..e4b6e40 100644
+--- a/echod/internal/feature/detect/backends.go
++++ b/echod/internal/feature/detect/backends.go
+@@ -41,6 +41,9 @@ type backend interface {
+ 
+ // newBackend builds the engine for one of them.
+ func newBackend(k wake.Kind) (backend, error) {
++	if k == wake.KindPryon {
++		return newPryonBackend()
++	}
+ 	if k == wake.KindOpenWakeWord {
+ 		front, err := oww.New()
+ 		if err != nil {
+diff --git a/echod/internal/feature/detect/pryon_android.go b/echod/internal/feature/detect/pryon_android.go
+new file mode 100644
+index 0000000..59e802c
+--- /dev/null
++++ b/echod/internal/feature/detect/pryon_android.go
+@@ -0,0 +1,291 @@
++//go:build android && arm && cgo
++
++package detect
++
++// Amazon's Pryon, the wake word engine of the Echo's own firmware, for TECHO5 Panel on an Echo still
++// running Fire OS (the Echo Show 5, checkers). Fire OS keeps it in /system/lib/libpryon.so and its
++// model sets beside the others (lib/wake/firmware.go). It is loaded when the first such wake word is
++// chosen, into this process: an executable started by the app links against /system/lib the way any
++// does, and the library runs as the app's own user (checked on checkers, Fire OS 8149, 2026-12-01).
++//
++// The API is a process-wide singleton addressed by string ids. The calls and the layout of a result
++// are those recovered by echo-dot-assist (hassmic, MIT; src/include/pryon_api.h, docs/re-pryon.md).
++// Results come on the library's own decoder threads; they are queued in C and taken by feed, so no
++// Go code runs on a thread Go did not start. Pryon reports a decision, not a running score: an accept
++// is a score of 1, a near miss NearMiss (logged as one, never over a threshold that means anything),
++// and anything else 0.
++
++/*
++#cgo LDFLAGS: -ldl
++#include <dlfcn.h>
++#include <pthread.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++typedef struct {
++	int32_t encoding, sampleRate, bitsPerSample, numChannels;
++	int32_t channelTypes[32];
++} pryon_format;
++
++typedef struct {
++	uint8_t     u00[0x08];
++	uint64_t    begin;        // +0x08
++	uint8_t     u10[0x0c];
++	const char *keyword;      // +0x1c
++	uint8_t     u20[0x04];
++	int32_t     type;         // +0x24: 0 near miss, 2 accept
++	uint32_t    meta_size;    // +0x28
++	const void *meta;         // +0x2c
++	uint8_t     u30[0x10];
++	uint64_t    end;          // +0x40
++} pryon_result;
++
++typedef void (*pryon_log_cb)(int, const char *, const char *);
++typedef void (*pryon_result_cb)(const char *, pryon_result *);
++
++static int (*p_set_log)(pryon_log_cb);
++static int (*p_set_result)(pryon_result_cb);
++static int (*p_set_new)(const char *, const char *, const char *);
++static int (*p_set_delete)(const char *);
++static void (*p_format_default)(pryon_format *);
++static int (*p_decoder_new)(const char *, const char *, const char *, pryon_format, const char *);
++static int (*p_push)(const char *, uint64_t, const int16_t *, uint32_t);
++static int (*p_decoder_delete)(const char *);
++
++typedef struct {
++	char decoder[48];
++	int32_t type;
++	uint64_t begin, end;
++} pryon_event;
++
++#define PRYON_QUEUE 32
++static pryon_event queue[PRYON_QUEUE];
++static int queued;
++static unsigned lost;
++static pthread_mutex_t queue_mu = PTHREAD_MUTEX_INITIALIZER;
++
++static void on_log(int level, const char *tag, const char *msg) {
++	// 0 to 2 are errors and warnings; the rest is the library talking to itself, hundreds of lines a minute.
++	if (level <= 2) fprintf(stderr, "pryon %s: %s\n", tag ? tag : "", msg ? msg : "");
++}
++
++static void on_result(const char *decoder, pryon_result *r) {
++	if (!decoder || !r) return;
++	pthread_mutex_lock(&queue_mu);
++	if (queued < PRYON_QUEUE) {
++		pryon_event *e = &queue[queued++];
++		snprintf(e->decoder, sizeof e->decoder, "%s", decoder);
++		e->type = r->type;
++		e->begin = r->begin;
++		e->end = r->end;
++	} else {
++		lost++;
++	}
++	pthread_mutex_unlock(&queue_mu);
++}
++
++static const char *pryon_init(void) {
++	static const char *err;
++	static int done;
++	if (done) return err;
++	done = 1;
++	void *h = dlopen("/system/lib/libpryon.so", RTLD_NOW | RTLD_GLOBAL);
++	if (!h) return err = dlerror();
++#define SYM(v, name) if (!(*(void **)&v = dlsym(h, name))) return err = "libpryon.so lacks " name
++	SYM(p_set_log, "PryonApi_SetLoggingCallback");
++	SYM(p_set_result, "PryonApi_SetEnumeratedResultCallback");
++	SYM(p_set_new, "PryonModelSet_New");
++	SYM(p_set_delete, "PryonModelSet_Delete");
++	SYM(p_format_default, "PryonDecoder_NewPryonMultichannelAudioFormat_Default");
++	SYM(p_decoder_new, "PryonDecoder_NewSpotterAudioDecoder");
++	SYM(p_push, "PryonDecoder_PushAudioEventSamples");
++	SYM(p_decoder_delete, "PryonDecoder_Delete");
++#undef SYM
++	p_set_log(on_log);
++	p_set_result(on_result);
++	return NULL;
++}
++
++static int pryon_open(const char *set, const char *decoder, const char *manifest) {
++	pryon_format f;
++	int rc = p_set_new(set, manifest, "");
++	if (rc) return 100 + rc;
++	p_format_default(&f);
++	rc = p_decoder_new(decoder, set, "pryon", f, "{}");
++	if (rc) { p_set_delete(set); return 200 + rc; }
++	return 0;
++}
++
++static void pryon_close(const char *set, const char *decoder) {
++	p_decoder_delete(decoder);
++	p_set_delete(set);
++}
++
++static int pryon_push(const char *decoder, uint64_t at, const int16_t *s, uint32_t n) {
++	return p_push(decoder, at, s, n);
++}
++
++static int pryon_take(pryon_event *out, int max, unsigned *dropped) {
++	pthread_mutex_lock(&queue_mu);
++	int n = queued < max ? queued : max;
++	memcpy(out, queue, n * sizeof *out);
++	memmove(queue, queue + n, (queued - n) * sizeof *queue);
++	queued -= n;
++	*dropped = lost;
++	lost = 0;
++	pthread_mutex_unlock(&queue_mu);
++	return n;
++}
++*/
++import "C"
++
++import (
++	"fmt"
++	"log/slog"
++	"sync"
++	"unsafe"
++
++	"github.com/HuskerMinion/techo5/echod/internal/lib/wake"
++)
++
++const (
++	pryonNearMiss = 0
++	pryonAccept   = 2
++)
++
++var (
++	pryonOnce sync.Once
++	pryonErr  error
++)
++
++// pryonDecoder is one wake word's model set and decoder in the library, under ids of its own.
++type pryonDecoder struct {
++	set, dec *C.char
++	at       uint64 // samples pushed: the decoder's clock
++}
++
++type pryonBackend struct {
++	mu     sync.Mutex
++	decs   map[string]*pryonDecoder // by model id
++	byDec  map[string]string        // decoder id -> model id
++	scores map[string]float64
++	gone   []string
++	events [32]C.pryon_event
++	serial int
++}
++
++func newPryonBackend() (backend, error) {
++	pryonOnce.Do(func() {
++		if e := C.pryon_init(); e != nil {
++			pryonErr = fmt.Errorf("wake: Amazon's engine: %s", C.GoString(e))
++		}
++	})
++	if pryonErr != nil {
++		return nil, pryonErr
++	}
++	return &pryonBackend{decs: map[string]*pryonDecoder{}, byDec: map[string]string{}, scores: map[string]float64{}}, nil
++}
++
++func (b *pryonBackend) load(m wake.Model) error {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	if _, ok := b.decs[m.ID]; ok {
++		b.unloadLocked(m.ID)
++	}
++	// Fresh ids for every load: the library keys everything by them, and a set being deleted under an
++	// id while a new one is made under the same would be a race inside it.
++	b.serial++
++	setID := fmt.Sprintf("techo5-ms-%d", b.serial)
++	decID := fmt.Sprintf("techo5-dec-%d", b.serial)
++	d := &pryonDecoder{set: C.CString(setID), dec: C.CString(decID)}
++	manifest := C.CString(m.Path)
++	defer C.free(unsafe.Pointer(manifest))
++	if rc := C.pryon_open(d.set, d.dec, manifest); rc != 0 {
++		C.free(unsafe.Pointer(d.set))
++		C.free(unsafe.Pointer(d.dec))
++		return fmt.Errorf("wake: Amazon's engine refused %s (%d)", m.Path, int(rc))
++	}
++	b.decs[m.ID] = d
++	b.byDec[decID] = m.ID
++	slog.Info("wake word on Amazon's engine", "id", m.ID, "phrase", m.Phrase, "model", m.Path)
++	return nil
++}
++
++func (b *pryonBackend) unload(id string) {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	b.unloadLocked(id)
++}
++
++func (b *pryonBackend) unloadLocked(id string) {
++	d, ok := b.decs[id]
++	if !ok {
++		return
++	}
++	C.pryon_close(d.set, d.dec)
++	delete(b.byDec, C.GoString(d.dec))
++	C.free(unsafe.Pointer(d.set))
++	C.free(unsafe.Pointer(d.dec))
++	delete(b.decs, id)
++	delete(b.scores, id)
++}
++
++func (b *pryonBackend) feed(frame []int16) (map[string]float64, bool) {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	if len(frame) > 0 {
++		for id, d := range b.decs {
++			if rc := C.pryon_push(d.dec, C.uint64_t(d.at), (*C.int16_t)(unsafe.Pointer(&frame[0])), C.uint32_t(len(frame))); rc != 0 {
++				slog.Error("wake word dropped: Amazon's engine refused audio", "id", id, "rc", int(rc))
++				b.unloadLocked(id)
++				b.gone = append(b.gone, id)
++				continue
++			}
++			d.at += uint64(len(frame))
++		}
++	}
++	for id := range b.decs {
++		b.scores[id] = 0
++	}
++	var dropped C.uint
++	n := int(C.pryon_take(&b.events[0], C.int(len(b.events)), &dropped))
++	if dropped > 0 {
++		slog.Warn("Amazon's engine: results lost", "count", int(dropped))
++	}
++	for i := 0; i < n; i++ {
++		e := &b.events[i]
++		id, ok := b.byDec[C.GoString(&e.decoder[0])]
++		if !ok {
++			continue
++		}
++		d := b.decs[id]
++		lag := float64(d.at-uint64(e.end)) / 16
++		switch int(e._type) {
++		case pryonAccept:
++			b.scores[id] = 1
++			slog.Info("Amazon's engine: accept", "id", id, "word_ms", float64(uint64(e.end)-uint64(e.begin))/16, "reported_after_ms", lag)
++		case pryonNearMiss:
++			b.scores[id] = max(b.scores[id], NearMiss)
++			slog.Info("Amazon's engine: near miss", "id", id, "reported_after_ms", lag)
++		}
++	}
++	return b.scores, true
++}
++
++func (b *pryonBackend) failed() []string {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	gone := b.gone
++	b.gone = nil
++	return gone
++}
++
++func (b *pryonBackend) close() {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	for id := range b.decs {
++		b.unloadLocked(id)
++	}
++}
+diff --git a/echod/internal/feature/detect/pryon_other.go b/echod/internal/feature/detect/pryon_other.go
+new file mode 100644
+index 0000000..f68eb8c
+--- /dev/null
++++ b/echod/internal/feature/detect/pryon_other.go
+@@ -0,0 +1,11 @@
++//go:build !(android && arm && cgo)
++
++package detect
++
++import "errors"
++
++// newPryonBackend: Amazon's engine is the firmware's libpryon.so, which only an ARMv7 Android build
++// can load (pryon_android.go). Elsewhere no firmware model is listed (lib/wake/firmware_none.go).
++func newPryonBackend() (backend, error) {
++	return nil, errors.New("wake: Amazon's engine is not part of this build")
++}
+diff --git a/echod/internal/lib/wake/cache.go b/echod/internal/lib/wake/cache.go
+index b1e8e46..0597ce3 100644
+--- a/echod/internal/lib/wake/cache.go
++++ b/echod/internal/lib/wake/cache.go
+@@ -22,7 +22,7 @@ func Cached(dir string, inUse []string) ([]Model, int64) {
+ 	var stale []Model
+ 	var bytes int64
+ 	for _, m := range models {
+-		if m.Uploaded || slices.Contains(inUse, m.ID) {
++		if m.Uploaded || m.Firmware || slices.Contains(inUse, m.ID) {
+ 			continue
+ 		}
+ 		stale = append(stale, m)
+diff --git a/echod/internal/lib/wake/firmware.go b/echod/internal/lib/wake/firmware.go
+new file mode 100644
+index 0000000..8acbb1c
+--- /dev/null
++++ b/echod/internal/lib/wake/firmware.go
+@@ -0,0 +1,52 @@
++package wake
++
++import (
++	"os"
++	"path/filepath"
++)
++
++// Amazon's own wake words, where the device's firmware still has them: an Echo Show running Fire OS
++// with TECHO5 Panel on top (the Echo Show 5, checkers) keeps Pryon model sets under
++// /system/local/models/keyword/<locale>/<WORD>/pryon.manifest, and runs them on the firmware's own
++// libpryon.so (feature/detect/pryon_android.go), on the audio Fire OS's own front end has already
++// beamformed and echo cancelled. They are listed beside the downloaded models under ids of their own,
++// are never cache (cache.go), and only a build that can run them lists them (firmwareEngine).
++
++// FirmwareRoot is where Fire OS keeps its keyword model sets. A var, for tests.
++var FirmwareRoot = "/system/local/models/keyword"
++
++// FirmwareLocale is the locale whose model sets are offered: Fire OS carries each word in about twenty,
++// and offering all of them would bury the picker.
++var FirmwareLocale = "en-US"
++
++// firmwareWords are the words offered, in the picker's order. "(Amazon)" tells them apart from the
++// microWakeWord models of the same name.
++var firmwareWords = []struct{ dir, id, phrase string }{
++	{"ALEXA", "amazon_alexa", "Alexa (Amazon)"},
++	{"ECHO", "amazon_echo", "Echo (Amazon)"},
++	{"COMPUTER", "amazon_computer", "Computer (Amazon)"},
++	{"AMAZON", "amazon_amazon", "Amazon (Amazon)"},
++}
++
++// Firmware lists the firmware's wake words this build can run, none where it cannot or they are absent.
++func Firmware() []Model {
++	if !firmwareEngine {
++		return nil
++	}
++	var out []Model
++	for _, w := range firmwareWords {
++		manifest := filepath.Join(FirmwareRoot, FirmwareLocale, w.dir, "pryon.manifest")
++		if fi, err := os.Stat(manifest); err != nil || !fi.Mode().IsRegular() {
++			continue
++		}
++		out = append(out, Model{
++			ID:        w.id,
++			Phrase:    w.phrase,
++			Languages: []string{FirmwareLocale[:2]},
++			Kind:      KindPryon,
++			Path:      manifest,
++			Firmware:  true,
++		})
++	}
++	return out
++}
+diff --git a/echod/internal/lib/wake/firmware_none.go b/echod/internal/lib/wake/firmware_none.go
+new file mode 100644
+index 0000000..102d07e
+--- /dev/null
++++ b/echod/internal/lib/wake/firmware_none.go
+@@ -0,0 +1,6 @@
++//go:build !(android && arm && cgo)
++
++package wake
++
++// firmwareEngine: no Pryon backend in this build, so the firmware's model sets are not offered.
++const firmwareEngine = false
+diff --git a/echod/internal/lib/wake/firmware_pryon.go b/echod/internal/lib/wake/firmware_pryon.go
+new file mode 100644
+index 0000000..2598d10
+--- /dev/null
++++ b/echod/internal/lib/wake/firmware_pryon.go
+@@ -0,0 +1,6 @@
++//go:build android && arm && cgo
++
++package wake
++
++// firmwareEngine: an ARMv7 Android build has the Pryon backend (feature/detect/pryon_android.go).
++const firmwareEngine = true
+diff --git a/echod/internal/lib/wake/models.go b/echod/internal/lib/wake/models.go
+index 27145d7..4310863 100644
+--- a/echod/internal/lib/wake/models.go
++++ b/echod/internal/lib/wake/models.go
+@@ -33,6 +33,9 @@ type Kind string
+ const (
+ 	KindOpenWakeWord  Kind = "openwakeword"
+ 	KindMicroWakeWord Kind = "microwakeword"
++	// KindPryon is Amazon's own engine, the firmware's libpryon.so, on an Echo still running Fire OS
++	// (firmware.go). Its models are model sets the firmware carries, not files that arrive.
++	KindPryon Kind = "pryon"
+ )
+ 
+ type Model struct {
+@@ -61,6 +64,10 @@ type Model struct {
+ 	// FromHomeAssistant is whether it came from Home Assistant's custom_wake_words (Adopt), which is
+ 	// nearly always somebody's own trained model and so runs on the exact front end, like an upload.
+ 	FromHomeAssistant bool
++
++	// Firmware is whether it is one of the device firmware's own (firmware.go): never cache, never
++	// deleted, and Path is the firmware's model set, outside the model directory.
++	Firmware bool
+ }
+ 
+ // manifest is the JSON that ships beside a model, as Home Assistant serves it from
+@@ -95,7 +102,7 @@ type manifest struct {
+ func Installed(dir string) ([]Model, error) {
+ 	entries, err := os.ReadDir(dir)
+ 	if os.IsNotExist(err) {
+-		return nil, nil
++		return Firmware(), nil
+ 	}
+ 	if err != nil {
+ 		return nil, err
+@@ -110,7 +117,7 @@ func Installed(dir string) ([]Model, error) {
+ 		id := strings.TrimSuffix(e.Name(), ".tflite")
+ 		out = append(out, load(dir, id))
+ 	}
+-	return out, nil
++	return append(out, Firmware()...), nil
+ }
+ 
+ // kindOf asks the model which engine runs it. An openWakeWord classifier takes a window of

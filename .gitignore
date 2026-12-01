@@ -1,0 +1,11 @@
+# Never commit: signing keys, APKs, Amazon files, device dumps, recordings
+*.apk
+*.p12
+*.jks
+*.keystore
+*.img
+*.bin
+*.wav
+*.raw
+hostwatch.conf
+out/

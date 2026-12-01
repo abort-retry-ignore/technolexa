@@ -1,0 +1,15 @@
+# technolexa: appended once to /data/local/hassmic/hassmic.conf (root). Not part of stock hassmic.
+# While /data/local/technolexa/hassmic-satellite-off exists, hassmic's satellite stays off at boot (TECHO5 Panel owns
+# the mic: Fire OS gives Amazon's processed audio to one recorder) and hostwatch.sh does the satellite's root duties
+# besides voice. hassmic's firewall service still runs. The tries reset keeps hassmic's boot.sh from taking its early
+# exit for a failed update. Undo: remove the flag, kill hostwatch (its pid file), `start hassmic`.
+# hassmic.conf is also read by hassmic's OTA tools: act only when main.sh's satellite mode sources it.
+case "$0:${1:-}" in
+  /data/local/hassmic/ota/current/main.sh:satellite|/system/hassmic/main.sh:satellite)
+    if [ -f /data/local/technolexa/hassmic-satellite-off ]; then
+      if [ -f /data/local/technolexa/hostwatch.sh ]; then
+        setsid /system/bin/sh /data/local/technolexa/hostwatch.sh </dev/null >/dev/null 2>&1 &
+      fi
+      echo 0 > /data/local/hassmic/ota/tries; exit 0
+    fi ;;
+esac
