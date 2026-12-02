@@ -40,7 +40,7 @@ Details: [docs/architecture.md](docs/architecture.md).
 |---|---|
 | `build.sh`, `upstream.json`, `fetch-models.py` | Reproducible APK build: upstream techo5 + techo5-panel at pinned tag/commit pairs, `patches/` applied with `git am`, upstream's own `tools/build-apk.sh` |
 | `patches/techo5-panel/` | Android 7.1 (API 25) support: build level, guarded API-26 calls, direct-boot-aware Home |
-| `patches/techo5/` | 0001: Amazon's wake word engine (Pryon) as a TECHO5 wake backend. 0002: echo-dot-assist's word aligner, so the request starts where "Alexa" ends. 0003: Amazon's natural turn taking, **logged only** (research) |
+| `patches/techo5/` | 0001: Amazon's wake word engine (Pryon) as a TECHO5 wake backend. 0002: echo-dot-assist's word aligner, so the request starts where "Alexa" ends. 0003: Amazon's natural turn taking, **logged only** (research). 0004: the engine's decoder made again when it ends itself after a burst of detections |
 | `device/` | `hostwatch.sh`, its config example and the hassmic hook that starts it |
 | `tools/ntt_probe.c` | Research tool: Amazon's natural turn taking outside Alexa |
 | `docs/` | [install](docs/install.md), [architecture](docs/architecture.md), [gotchas](docs/gotchas.md), [updating](docs/updating.md), [rollback](docs/rollback.md), [turn taking](docs/turn-taking.md), [other Echos](docs/other-echos.md) |

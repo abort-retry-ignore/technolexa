@@ -1,0 +1,300 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: technolexa <build@localhost>
+Date: Wed, 02 Dec 2026 18:08:42 +0000
+Subject: [PATCH 4/4] Amazon's engine: a decoder that ends itself is made
+ again, not dropped
+
+libpryon ends a decoder after too many detections in a short time ("Defensively
+restarting Pryon decoder due to too many detection events in a short period of
+time") and refuses every push after; the restart is the caller's, as stock's wake
+word service does it and echo-dot-assist since its #243. The backend took the
+word out instead, and the engine's reload (dropped.go) leaves a word out for good
+when it fails again within ten minutes: a second burst of "Alexa"s, or a TV,
+could leave the Echo deaf to its wake word.
+
+Now the decoder is made again at once on the model set it had (which stays
+loaded), under a fresh id, its turn-taking mode given again; while none can be
+made, nothing is pushed and it is tried once a second. Said once each way.
+
+Test (needs the firmware and a recording, skipped otherwise):
+TestPryonDecoderRestart, under qemu-arm in a sandbox with cronos 8151's
+/system and the en-US ALEXA set (= checkers 8149's): one "Alexa" every 2.6 s
+for 104 s, fed at real time: the guard at 30 accepts, the decoder made again,
+40 of 40 accepted.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../internal/feature/detect/pryon_android.go  | 81 ++++++++++++++++--
+ .../feature/detect/pryon_ntt_android.go       | 19 +++--
+ .../detect/pryon_restart_android_test.go      | 85 +++++++++++++++++++
+ 3 files changed, 168 insertions(+), 17 deletions(-)
+ create mode 100644 echod/internal/feature/detect/pryon_restart_android_test.go
+
+diff --git a/echod/internal/feature/detect/pryon_android.go b/echod/internal/feature/detect/pryon_android.go
+index b180b97..db95029 100644
+--- a/echod/internal/feature/detect/pryon_android.go
++++ b/echod/internal/feature/detect/pryon_android.go
+@@ -110,21 +110,30 @@ static const char *pryon_init(void) {
+ 	return NULL;
+ }
+ 
+-static int pryon_open(const char *set, const char *decoder, const char *manifest) {
++static int pryon_decoder_new(const char *set, const char *decoder) {
+ 	pryon_format f;
++	p_format_default(&f);
++	return p_decoder_new(decoder, set, "pryon", f, "{}");
++}
++
++static int pryon_open(const char *set, const char *decoder, const char *manifest) {
+ 	int rc = p_set_new(set, manifest, "");
+ 	if (rc) return 100 + rc;
+-	p_format_default(&f);
+-	rc = p_decoder_new(decoder, set, "pryon", f, "{}");
++	rc = pryon_decoder_new(set, decoder);
+ 	if (rc) { p_set_delete(set); return 200 + rc; }
+ 	return 0;
+ }
+ 
+-static void pryon_close(const char *set, const char *decoder) {
+-	p_decoder_delete(decoder);
++// pryon_close with live 0: the decoder is gone already (it ended itself and none was made since).
++static void pryon_close(const char *set, const char *decoder, int live) {
++	if (live) p_decoder_delete(decoder);
+ 	p_set_delete(set);
+ }
+ 
++static void pryon_decoder_delete(const char *decoder) {
++	p_decoder_delete(decoder);
++}
++
+ static int pryon_push(const char *decoder, uint64_t at, const int16_t *s, uint32_t n) {
+ 	return p_push(decoder, at, s, n);
+ }
+@@ -198,6 +207,11 @@ type pryonDecoder struct {
+ 	base     uint64           // the backend's count when it was made, which maps the decoder's clock onto recent
+ 	align    *wakealign.Model // nil: none for this word
+ 	pending  *pryonWord       // an accept waiting for its alignment
++
++	// A decoder that ended itself (restart): dead while none could be made since, nothing pushed to it then.
++	dead          bool
++	retry, said   time.Time // the next try; when a restart was last said
++	unsaid, ended int       // restarts not said since; in all
+ }
+ 
+ // pryonWord is an accepted word on its way to being reported.
+@@ -298,7 +312,11 @@ func (b *pryonBackend) unloadLocked(id string) {
+ 	if !ok {
+ 		return
+ 	}
+-	C.pryon_close(d.set, d.dec)
++	live := C.int(1)
++	if d.dead {
++		live = 0
++	}
++	C.pryon_close(d.set, d.dec, live)
+ 	delete(b.byDec, C.GoString(d.dec))
+ 	C.free(unsafe.Pointer(d.set))
+ 	C.free(unsafe.Pointer(d.dec))
+@@ -318,10 +336,12 @@ func (b *pryonBackend) feed(frame []int16) (map[string]float64, bool) {
+ 		}
+ 		b.total += uint64(len(frame))
+ 		for id, d := range b.decs {
++			if d.dead {
++				b.restart(id, d, 0)
++				continue // a new one starts with the next frame
++			}
+ 			if rc := C.pryon_push(d.dec, C.uint64_t(d.at), (*C.int16_t)(unsafe.Pointer(&frame[0])), C.uint32_t(len(frame))); rc != 0 {
+-				slog.Error("wake word dropped: Amazon's engine refused audio", "id", id, "rc", int(rc))
+-				b.unloadLocked(id)
+-				b.gone = append(b.gone, id)
++				b.restart(id, d, int(rc))
+ 				continue
+ 			}
+ 			d.at += uint64(len(frame))
+@@ -363,6 +383,49 @@ func (b *pryonBackend) feed(frame []int16) (map[string]float64, bool) {
+ 	return b.scores, true
+ }
+ 
++// restart makes a decoder that refused audio again, on the model set it had (which stays loaded). libpryon ends a
++// decoder after too many detections in a short time ("Defensively restarting Pryon decoder due to too many detection
++// events in a short period of time. Accept count: 12") and refuses every push after; the restart is the caller's, as
++// stock's wake word service does it ("Restarting ape due to engine failure") and echo-dot-assist since its #243.
++// Taking the word out instead (the engine's drop, then dropped.go's reload) left it out for good when a second burst
++// came within ten minutes: a few "Alexa"s in a row, or a TV saying it, could leave the Echo deaf to its wake word.
++// The refused frame is lost to it; the new decoder, under a fresh id like every load's, counts from the next frame.
++// Tried at most once a second while none can be made, nothing pushed meanwhile; said once each way, and a decoder
++// that ends again within ten seconds of the last restart only every ten seconds with a count.
++func (b *pryonBackend) restart(id string, d *pryonDecoder, rc int) {
++	now := time.Now()
++	if now.Before(d.retry) {
++		return
++	}
++	d.retry = now.Add(time.Second)
++	was := d.dead
++	if !was {
++		C.pryon_decoder_delete(d.dec)
++		d.ended++
++	}
++	delete(b.byDec, C.GoString(d.dec))
++	C.free(unsafe.Pointer(d.dec))
++	b.serial++
++	decID := fmt.Sprintf("techo5-dec-%d", b.serial)
++	d.dec = C.CString(decID)
++	d.at, d.base = 0, b.total
++	d.dead = C.pryon_decoder_new(d.set, d.dec) != 0
++	if !d.dead {
++		b.byDec[decID] = id
++		b.nttApply(id, d)
++	}
++	if d.dead && was || !d.dead && !was && !d.said.IsZero() && now.Sub(d.said) < 10*time.Second {
++		d.unsaid++
++		return
++	}
++	if d.dead {
++		slog.Error("Amazon's engine ended its decoder and could not start it again; trying once a second", "id", id, "rc", rc)
++	} else {
++		slog.Warn("Amazon's engine ended its decoder; started again", "id", id, "rc", rc, "more_since_last_said", d.unsaid, "restarts", d.ended)
++	}
++	d.said, d.unsaid = now, 0
++}
++
+ // advance moves an accepted word on: its alignment started once the window is in, its wake reported once the answer
+ // is (or the wait is over), with where the request starts.
+ func (b *pryonBackend) advance(id string, d *pryonDecoder) {
+diff --git a/echod/internal/feature/detect/pryon_ntt_android.go b/echod/internal/feature/detect/pryon_ntt_android.go
+index ac64626..d2b75f5 100644
+--- a/echod/internal/feature/detect/pryon_ntt_android.go
++++ b/echod/internal/feature/detect/pryon_ntt_android.go
+@@ -152,8 +152,8 @@ import (
+ )
+ 
+ const (
+-	nttFile  = "pryon-ntt"   // in the state folder: the mode, 0..4; none or 0 off
+-	nttDir   = "ntt"         // in the state folder: each result's details, the newest nttKeep
++	nttFile  = "pryon-ntt" // in the state folder: the mode, 0..4; none or 0 off
++	nttDir   = "ntt"       // in the state folder: each result's details, the newest nttKeep
+ 	nttKeep  = 300
+ 	nttLook  = 2 * pryonRate // how often (in audio) the file is looked at
+ 	nttMaxOn = 4
+@@ -183,14 +183,14 @@ const nttQueue = 8 // the C queue's length (NTT_QUEUE)
+ 
+ // nttEvent is one result, taken off the audio path to be logged and kept.
+ type nttEvent struct {
+-	id                           string
+-	at                           time.Time
+-	eos                          bool
+-	typ, mode                    int
++	id                              string
++	at                              time.Time
++	eos                             bool
++	typ, mode                       int
+ 	beganAgo, detectedAgo, endedAgo int64 // ms of audio before it was taken
+ 	speechMs                        int64
+-	metaSize, metaLen            int
+-	meta, raw                    []byte
++	metaSize, metaLen               int
++	meta, raw                       []byte
+ }
+ 
+ // nttApply gives a new decoder the mode the others have.
+@@ -285,6 +285,9 @@ func (b *pryonBackend) nttLook() {
+ 		})
+ 	}
+ 	for id, d := range b.decs {
++		if d.dead {
++			continue // given the mode when it is made again (nttApply)
++		}
+ 		if rc := C.ntt_mode(d.dec, C.int(want)); rc != 0 {
+ 			slog.Warn("Amazon's engine: turn taking refused", "id", id, "mode", nttModeName(want), "rc", int(rc))
+ 		}
+diff --git a/echod/internal/feature/detect/pryon_restart_android_test.go b/echod/internal/feature/detect/pryon_restart_android_test.go
+new file mode 100644
+index 0000000..7ca58fc
+--- /dev/null
++++ b/echod/internal/feature/detect/pryon_restart_android_test.go
+@@ -0,0 +1,85 @@
++//go:build android && arm && cgo
++
++package detect
++
++import (
++	"encoding/binary"
++	"os"
++	"testing"
++	"time"
++
++	"github.com/HuskerMinion/techo5/echod/internal/lib/wake"
++)
++
++// TestPryonDecoderRestart runs the firmware's own libpryon on a recording that says the wake word over and over, as
++// a burst of "Alexa"s or a TV might: libpryon ends its decoder after about a dozen detections in a short time and
++// refuses every push after; the backend must make it again and go on accepting. It needs an Echo's firmware
++// (/system/lib/libpryon.so and a model set) and such a recording, so it runs only where they are given:
++//
++//	TECHO5_PRYON_MANIFEST=/system/local/models/keyword/en-US/ALEXA/pryon.manifest
++//	TECHO5_PRYON_WAV=<16 kHz mono 16-bit, the wake word every 2 to 3 s for a minute or more>
++//
++// On an Echo running Fire OS, or in a bionic sandbox holding the firmware's /system (under qemu-arm).
++func TestPryonDecoderRestart(t *testing.T) {
++	manifest, wav := os.Getenv("TECHO5_PRYON_MANIFEST"), os.Getenv("TECHO5_PRYON_WAV")
++	if manifest == "" || wav == "" {
++		t.Skip("TECHO5_PRYON_MANIFEST and TECHO5_PRYON_WAV not given")
++	}
++	if _, err := os.Stat("/system/lib/libpryon.so"); err != nil {
++		t.Skip("no /system/lib/libpryon.so")
++	}
++	raw, err := os.ReadFile(wav)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(raw) < 44 || string(raw[:4]) != "RIFF" || binary.LittleEndian.Uint32(raw[24:]) != 16000 {
++		t.Fatal("want a 16 kHz WAV")
++	}
++	pcm := raw[44:]
++	samples := make([]int16, len(pcm)/2)
++	for i := range samples {
++		samples[i] = int16(binary.LittleEndian.Uint16(pcm[2*i:]))
++	}
++	AlignDir = t.TempDir() // no aligner: each accept is reported at once
++
++	be, err := newPryonBackend()
++	if err != nil {
++		t.Fatal(err)
++	}
++	b := be.(*pryonBackend)
++	defer b.close()
++	if err := b.load(wake.Model{ID: "amazon_alexa", Phrase: "Alexa", Path: manifest}); err != nil {
++		t.Fatal(err)
++	}
++	// at the pace audio comes on the Echo: the engine decodes on threads of its own, behind the pushes
++	const frame = 160
++	accepts, last := 0, -1.0
++	start := time.Now()
++	for at := 0; at+frame <= len(samples)+2*pryonRate; at += frame {
++		if due := start.Add(time.Duration(at) * time.Second / pryonRate); time.Until(due) > 0 {
++			time.Sleep(time.Until(due))
++		}
++		in := make([]int16, frame) // two seconds of silence after the recording, for its last results
++		if at+frame <= len(samples) {
++			in = samples[at : at+frame]
++		}
++		scores, _ := b.feed(in)
++		if scores["amazon_alexa"] == 1 {
++			accepts++
++			last = float64(at) / pryonRate
++		}
++	}
++	d := b.decs["amazon_alexa"]
++	if d == nil {
++		t.Fatal("the word was taken out")
++	}
++	t.Logf("%.0f s of audio: %d accepts, the last at %.1f s; the decoder ended itself %d times", float64(len(samples))/pryonRate, accepts, last, d.ended)
++	if d.dead {
++		t.Error("no decoder at the end")
++	}
++	if d.ended == 0 {
++		t.Log("the engine never ended its decoder: the recording is too short or too sparse to show the restart")
++	} else if last < float64(len(samples))/pryonRate-10 {
++		t.Errorf("no accept in the last %.0f s after the decoder was made again", float64(len(samples))/pryonRate-last)
++	}
++}
