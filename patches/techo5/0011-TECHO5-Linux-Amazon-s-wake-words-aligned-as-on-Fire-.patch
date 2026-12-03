@@ -1,0 +1,422 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: technolexa <build@localhost>
+Date: Fri, 4 Dec 2026 11:48:32 +1300
+Subject: [PATCH 11/11] TECHO5 Linux: Amazon's wake words aligned as on Fire
+ OS, by the helper
+
+On Fire OS the request after an accepted word starts where echo-dot-assist's
+aligner says the word ends (lib/wakealign). TECHO5 Linux is built without cgo,
+so its helper backend started every request 100 ms before Amazon's end, and
+speech-to-text heard the end of the wake word ("Alexa, play ...", "Let's
+play ..."). The aligner now runs in the helper (tools/pryon_stream -a), which
+holds the audio: where a word's model is in the chroot (/wakealign, or
+TECHO5_PRYON_ALIGN_DIR: <word>-en-US.wa and the .was it names), an accept is
+held until the helper says where its request starts (AL), aligned in the 2 s
+around Amazon's end through the household's speaker adaptation (kept beside the
+model), as the Android backend does; no answer near Amazon's end, or none 1.5 s
+past it, falls back as before. "Alexa, stop" while a wake is held opens no turn.
+
+Tests: a stand-in helper (aligned start used, no answer, stop takes it), and
+TestPryonAlignedReplay, the Android backend on a recording, to hold against the
+helper on the same recording.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../detect/pryon_align_android_test.go        |  62 +++++++++
+ .../feature/detect/pryon_helper_linux.go      | 129 +++++++++++++++---
+ .../feature/detect/pryon_helper_linux_test.go |  62 ++++++++-
+ 3 files changed, 230 insertions(+), 23 deletions(-)
+ create mode 100644 echod/internal/feature/detect/pryon_align_android_test.go
+
+diff --git a/echod/internal/feature/detect/pryon_align_android_test.go b/echod/internal/feature/detect/pryon_align_android_test.go
+new file mode 100644
+index 00000000..45c67f88
+--- /dev/null
++++ b/echod/internal/feature/detect/pryon_align_android_test.go
+@@ -0,0 +1,62 @@
++//go:build android && arm && cgo
++
++package detect
++
++import (
++	"encoding/binary"
++	"os"
++	"testing"
++	"time"
++
++	"github.com/HuskerMinion/techo5/echod/internal/lib/wake"
++)
++
++// TestPryonAlignedReplay: Amazon's engine and the wake word aligner as on an Echo running Fire OS, on a recording of
++// Amazon's processed stream fed at the pace audio comes; each wake's aligned start is logged ("the word aligned"), to
++// be held against the same recording through TECHO5 Linux's helper (tools/pryon_stream -a). Runs only where given:
++//
++//	TECHO5_PRYON_MANIFEST   the model set
++//	TECHO5_PRYON_ALIGN_WAV  16 kHz mono 16-bit
++//	TECHO5_PRYON_ALIGN_DIR  the aligner models (echo-dot-assist's wakealign/)
++func TestPryonAlignedReplay(t *testing.T) {
++	manifest, wav, dir := os.Getenv("TECHO5_PRYON_MANIFEST"), os.Getenv("TECHO5_PRYON_ALIGN_WAV"), os.Getenv("TECHO5_PRYON_ALIGN_DIR")
++	if manifest == "" || wav == "" || dir == "" {
++		t.Skip("TECHO5_PRYON_MANIFEST, TECHO5_PRYON_ALIGN_WAV and TECHO5_PRYON_ALIGN_DIR not given")
++	}
++	raw, err := os.ReadFile(wav)
++	if err != nil || len(raw) < 44 {
++		t.Fatal("no recording", err)
++	}
++	samples := make([]int16, (len(raw)-44)/2)
++	for i := range samples {
++		samples[i] = int16(binary.LittleEndian.Uint16(raw[44+2*i:]))
++	}
++	wasDir, wasNow := AlignDir, pryonPropsNow
++	defer func() { AlignDir, pryonPropsNow = wasDir, wasNow }()
++	AlignDir = dir
++	pryonPropsNow = func() pryonProps { return pryonProps{music: true} }
++	be, err := newPryonBackend()
++	if err != nil {
++		t.Fatal(err)
++	}
++	b := be.(*pryonBackend)
++	defer b.close()
++	if err := b.load(wake.Model{ID: "amazon_alexa", Phrase: "Alexa", Path: manifest}); err != nil {
++		t.Fatal(err)
++	}
++	const frame = 160
++	wakes, start := 0, time.Now()
++	for at := 0; at+frame <= len(samples)+2*pryonRate; at += frame {
++		if due := start.Add(time.Duration(at) * time.Second / pryonRate); time.Until(due) > 0 {
++			time.Sleep(time.Until(due))
++		}
++		in := make([]int16, frame)
++		if at+frame <= len(samples) {
++			in = samples[at : at+frame]
++		}
++		if s, _ := b.feed(in); s["amazon_alexa"] == 1 {
++			wakes++
++		}
++	}
++	t.Logf("%d wakes", wakes)
++}
+diff --git a/echod/internal/feature/detect/pryon_helper_linux.go b/echod/internal/feature/detect/pryon_helper_linux.go
+index c96befa5..514f946f 100644
+--- a/echod/internal/feature/detect/pryon_helper_linux.go
++++ b/echod/internal/feature/detect/pryon_helper_linux.go
+@@ -9,10 +9,17 @@ package detect
+ //
+ //	KW <keyword> <type> <begin> <end>   type 2 an accept, 0 a near miss; samples from the helper's start
+ //	RESTART <n> ok|failed               the engine ended its decoder after a burst of wakes, and the helper made it again
++//	AL <end> <start|-1> <adapted> <ms>  where the request after the word ending at <end> starts (the aligner, below)
++//	ADAPT <n>                           the household's speaker adaptation is in use from now on
+ //	READY, END <n>
+ //
+-// It is the Android backend (pryon_android.go) without the aligner (a cgo library): the request starts pryonFallback
+-// before Amazon's end. Only the word's own keyword wakes ("Alexa, stop" is one wake, as patch 0007 there), and the engine
++// It is the Android backend (pryon_android.go), its aligner included: echo-dot-assist's wake word aligner
++// (lib/wakealign, C) runs in the helper (pryon_stream -a), which holds the audio, so the daemon stays without cgo. A
++// word whose aligner model is in the chroot (pryonAlignDir: <word>-en-US.wa and the .was it names, from
++// echo-dot-assist's wakealign/) is held after its accept until the helper says where its request starts, aligned in
++// the 2 s around Amazon's end once half a second past it is in, through the household's speaker adaptation (kept
++// beside the model, <word>-en-US.adapt) where it has one; with no answer near Amazon's end, or none 1.5 s past it,
++// the request starts pryonFallback before Amazon's end, as without a model. Only the word's own keyword wakes ("Alexa, stop" is one wake, as patch 0007 there), and the engine
+ // is told what plays (AudioPlayerState, audio_playback, AlarmState) over the helper's control fd, as patch 0005 there.
+ // Where it runs on TECHO5's External ASP output (Amazon's front end through FrankenASP), it decides as on the Echo's
+ // own Fire OS.
+@@ -25,6 +32,8 @@ import (
+ 	"log/slog"
+ 	"os"
+ 	"os/exec"
++	"path"
++	"path/filepath"
+ 	"strconv"
+ 	"strings"
+ 	"sync"
+@@ -42,27 +51,50 @@ const (
+ 	pryonPropsEvery  = pryonRate / 4  // what plays is asked every quarter second of audio
+ 	pryonHelperQueue = 100            // frames waiting for the helper (2 s); more are dropped and counted
+ 
+-	pryonHelperName = "/pryon_stream" // in the chroot
+-	pryonAccept     = 2
+-	pryonNearMissKW = 0
++	pryonHelperName  = "/pryon_stream"             // in the chroot
++	pryonAlignAfter  = pryonRate / 2               // the aligner's window ends half a second past Amazon's end
++	pryonLate        = pryonAlignAfter + pryonRate // its answer is waited for until 1 s past that
++	pryonAlignLocale = "en-US"                     // the spoken language's model, as on Fire OS
++	pryonAligned     = -1                          // a pryonEvent: the helper's AL line
++	pryonAccept      = 2
++	pryonNearMissKW  = 0
+ )
+ 
+ // pryonHelperAgain: a helper that ended is started again at most this often. A var, for tests.
+ var pryonHelperAgain = 10 * time.Second
+ 
+-// pryonHelperCmd is the helper for a model set (its manifest's path inside the chroot), its control fd being 3. A var,
+-// for tests; TECHO5_PRYON_HELPER replaces "chroot <root> /pryon_stream" with a command of its own (a sandbox on a PC).
+-var pryonHelperCmd = func(manifest string) *exec.Cmd {
++// pryonHelperCmd is the helper for a model set (its manifest's path inside the chroot), its control fd being 3, with
++// extra arguments (the aligner's). A var, for tests; TECHO5_PRYON_HELPER replaces "chroot <root> /pryon_stream" with a
++// command of its own (a sandbox on a PC).
++var pryonHelperCmd = func(manifest string, extra []string) *exec.Cmd {
+ 	args := []string{"/usr/sbin/chroot", wake.PryonRoot(), pryonHelperName}
+ 	if h := os.Getenv("TECHO5_PRYON_HELPER"); h != "" {
+ 		args = strings.Fields(h)
+ 	}
+-	args = append(args, "-m", manifest, "-c", "3")
++	args = append(append(args, "-m", manifest, "-c", "3"), extra...)
+ 	cmd := exec.Command(args[0], args[1:]...)
+ 	cmd.Env = []string{"LD_LIBRARY_PATH=/system/lib:/vendor/lib", "ANDROID_ROOT=/system", "ANDROID_DATA=/data", "PATH=/system/bin"}
+ 	return cmd
+ }
+ 
++// pryonAlignDir is where the aligner models are, inside the chroot: TECHO5_PRYON_ALIGN_DIR, or /wakealign.
++func pryonAlignDir() string {
++	if d := os.Getenv("TECHO5_PRYON_ALIGN_DIR"); d != "" {
++		return d
++	}
++	return "/wakealign"
++}
++
++// pryonAlignArgs are the helper's aligner arguments for a firmware word ("amazon_alexa": -a /wakealign/alexa-en-US.wa
++// -s /wakealign/alexa-en-US.adapt), none where its model is not in the chroot. A var, for tests.
++var pryonAlignArgs = func(id string) []string {
++	wa := path.Join(pryonAlignDir(), strings.TrimPrefix(id, "amazon_")+"-"+pryonAlignLocale+".wa")
++	if _, err := os.Stat(filepath.Join(wake.PryonRoot(), wa)); err != nil {
++		return nil
++	}
++	return []string{"-a", wa, "-s", strings.TrimSuffix(wa, ".wa") + ".adapt"}
++}
++
+ // pryonProps is what the Echo plays, as the engine's client properties name it.
+ type pryonProps struct{ music, speech, alarm bool }
+ 
+@@ -91,8 +123,12 @@ func (q *propsPoll) due(n int) (pryonProps, bool) {
+ 
+ type pryonEvent struct {
+ 	kw         string
+-	kind       int
++	kind       int // pryonAccept, pryonNearMissKW, or pryonAligned
+ 	begin, end uint64
++
++	at      int64 // pryonAligned: where the request starts on the helper's count, -1 none
++	adapted bool
++	took    int64 // ms
+ }
+ 
+ // pryonHelper is one wake word's helper process.
+@@ -101,8 +137,10 @@ type pryonHelper struct {
+ 	cmd                   *exec.Cmd
+ 	ctl                   *os.File
+ 	frames                chan []int16
+-	base                  uint64 // the backend's count when the helper started: its sample 0
+-	ownEnd                uint64 // where the word's own last accept ended, on the helper's count (pryon_stopafter.go)
++	base                  uint64   // the backend's count when the helper started: its sample 0
++	ownEnd                uint64   // where the word's own last accept ended, on the helper's count (pryon_stopafter.go)
++	align                 []string // the aligner's arguments; none: each accept is reported at once
++	pending               *uint64  // an accept's end (the helper's count) waiting for its alignment
+ 	dropped               atomic.Uint64
+ 	ended                 atomic.Bool
+ 	started               time.Time
+@@ -132,7 +170,10 @@ func (b *pryonBackend) load(m wake.Model) error {
+ 		delete(b.words, m.ID)
+ 	}
+ 	manifest := strings.TrimPrefix(m.Path, wake.PryonRoot())
+-	h := &pryonHelper{id: m.ID, keyword: pryonKeyword(m.Path), manifest: manifest}
++	h := &pryonHelper{id: m.ID, keyword: pryonKeyword(m.Path), manifest: manifest, align: pryonAlignArgs(m.ID)}
++	if len(h.align) > 0 {
++		slog.Info("wake word aligned", "id", m.ID, "by", h.align[1], "helper", true)
++	}
+ 	if err := b.start(h); err != nil {
+ 		return fmt.Errorf("wake: Amazon's engine (helper) for %s: %w", m.ID, err)
+ 	}
+@@ -143,7 +184,7 @@ func (b *pryonBackend) load(m wake.Model) error {
+ 
+ // start runs the helper, with what plays as last asked.
+ func (b *pryonBackend) start(h *pryonHelper) error {
+-	cmd := pryonHelperCmd(h.manifest)
++	cmd := pryonHelperCmd(h.manifest, h.align)
+ 	r, w, err := os.Pipe()
+ 	if err != nil {
+ 		return err
+@@ -169,7 +210,7 @@ func (b *pryonBackend) start(h *pryonHelper) error {
+ 	}
+ 	r.Close()
+ 	h.cmd, h.ctl, h.frames, h.base, h.started = cmd, w, make(chan []int16, pryonHelperQueue), b.total, time.Now()
+-	h.ownEnd = 0
++	h.ownEnd, h.pending = 0, nil
+ 	h.ended.Store(false)
+ 	h.dropped.Store(0)
+ 	h.tell(b.props)
+@@ -218,8 +259,17 @@ func (h *pryonHelper) read(out io.Reader) {
+ 			begin, _ := strconv.ParseUint(f[3], 10, 64)
+ 			end, _ := strconv.ParseUint(f[4], 10, 64)
+ 			h.mu.Lock()
+-			h.events = append(h.events, pryonEvent{f[1], kind, begin, end})
++			h.events = append(h.events, pryonEvent{kw: f[1], kind: kind, begin: begin, end: end})
++			h.mu.Unlock()
++		case len(f) == 5 && f[0] == "AL":
++			end, _ := strconv.ParseUint(f[1], 10, 64)
++			at, _ := strconv.ParseInt(f[2], 10, 64)
++			took, _ := strconv.ParseInt(f[4], 10, 64)
++			h.mu.Lock()
++			h.events = append(h.events, pryonEvent{kind: pryonAligned, end: end, at: at, adapted: f[3] == "1", took: took})
+ 			h.mu.Unlock()
++		case len(f) == 2 && f[0] == "ADAPT":
++			slog.Info("wake word aligner: speaker adaptation in use", "id", h.id, "requests", f[1])
+ 		case len(f) > 0 && f[0] == "RESTART":
+ 			slog.Warn("Amazon's engine ended its decoder; the helper made it again", "id", h.id, "said", strings.Join(f[1:], " "))
+ 		case len(f) > 0 && f[0] == "READY":
+@@ -302,10 +352,26 @@ func (b *pryonBackend) feed(frame []int16) (map[string]float64, bool) {
+ 		h.events = nil
+ 		h.mu.Unlock()
+ 		for _, e := range evs {
++			if e.kind == pryonAligned {
++				if h.pending == nil || *h.pending != e.end {
++					continue // its wake was reported, or "stop" took it
++				}
++				near := any("none near")
++				if e.at >= 0 {
++					near = (e.at - int64(e.end)) * 1000 / pryonRate
++				}
++				slog.Info("Amazon's engine: the word aligned", "end_from_amazons_ms", near, "adapted", e.adapted, "took_ms", e.took, "helper", true)
++				b.report(id, h, e.end, e.at, "nothing aligned near Amazon's end")
++				continue
++			}
+ 			if !pryonOwnKeyword(h.keyword, e.kw) {
+ 				if e.kind == pryonAccept {
+ 					if pryonIsStopAfter(e.kw, e.begin, h.ownEnd) {
+-						pryonStopNow(id, b.props.sounding()) // "Alexa, stop" over something sounding
++						// "Alexa, stop" over something sounding; a wake still waiting for its alignment opens no turn
++						if pryonStopNow(id, b.props.sounding()) && h.pending != nil {
++							h.pending = nil
++							slog.Info("Amazon's engine: \"stop\" before the wake was reported: no turn", "id", id)
++						}
+ 					} else {
+ 						slog.Info("Amazon's engine: another keyword of the set, not a wake", "id", id, "keyword", e.kw)
+ 					}
+@@ -318,19 +384,40 @@ func (b *pryonBackend) feed(frame []int16) (map[string]float64, bool) {
+ 			case pryonAccept:
+ 				h.ownEnd = e.end
+ 				slog.Info("Amazon's engine: accept", "id", id, "word_ms", float64(e.end-e.begin)/16, "reported_after_ms", lag)
+-				at := int64(end) - pryonFallback
+-				ago := time.Duration(int64(b.total)-at) * time.Second / pryonRate
+-				setSpeechFrom(id, time.Now().Add(-ago))
+-				b.scores[id] = 1
++				switch {
++				case len(h.align) == 0:
++					b.report(id, h, e.end, -1, "no aligner for this word")
++				case h.pending == nil:
++					end := e.end
++					h.pending = &end // the helper aligns it once its window is in
++				}
+ 			case pryonNearMissKW:
+ 				b.scores[id] = max(b.scores[id], NearMiss)
+ 				slog.Info("Amazon's engine: near miss", "id", id, "reported_after_ms", lag)
+ 			}
+ 		}
++		if h.pending != nil && b.total >= h.base+*h.pending+h.dropped.Load()+pryonLate {
++			b.report(id, h, *h.pending, -1, "the aligner took over a second")
++		}
+ 	}
+ 	return b.scores, true
+ }
+ 
++// report says the wake (a score of 1) of the accept that ended at end, with where its request starts: at, or without
++// one (-1) pryonFallback before Amazon's end; both on the helper's count. Held with mu.
++func (b *pryonBackend) report(id string, h *pryonHelper, end uint64, at int64, why string) {
++	h.pending = nil
++	start := int64(h.base+end+h.dropped.Load()) - pryonFallback
++	if at >= 0 {
++		start = int64(h.base+h.dropped.Load()) + at
++	} else {
++		slog.Info("Amazon's engine: the request starts just before Amazon's end", "id", id, "why", why)
++	}
++	ago := time.Duration(int64(b.total)-start) * time.Second / pryonRate
++	setSpeechFrom(id, time.Now().Add(-ago))
++	b.scores[id] = 1
++}
++
+ func (b *pryonBackend) failed() []string { return nil }
+ 
+ func (b *pryonBackend) close() {
+diff --git a/echod/internal/feature/detect/pryon_helper_linux_test.go b/echod/internal/feature/detect/pryon_helper_linux_test.go
+index 1f4063e0..02abb5fa 100644
+--- a/echod/internal/feature/detect/pryon_helper_linux_test.go
++++ b/echod/internal/feature/detect/pryon_helper_linux_test.go
+@@ -22,7 +22,7 @@ echo "KW STOP 2 100 200"; echo "KW ALEXA 2 300 8000"; sleep 0.2; echo "KW ALEXA
+ 	was, wasNow, wasAgain := pryonHelperCmd, pryonPropsNow, pryonHelperAgain
+ 	defer func() { pryonHelperCmd, pryonPropsNow, pryonHelperAgain = was, wasNow, wasAgain }()
+ 	hold := "30"
+-	pryonHelperCmd = func(manifest string) *exec.Cmd {
++	pryonHelperCmd = func(manifest string, _ []string) *exec.Cmd {
+ 		cmd := exec.Command("/bin/sh", "-c", script)
+ 		cmd.Env = []string{"CTL=" + filepath.Join(dir, "ctl"), "HOLD=" + hold, "PATH=/usr/bin:/bin"}
+ 		return cmd
+@@ -131,7 +131,7 @@ func TestPryonHelperStopAfterWake(t *testing.T) {
+ echo "KW ALEXA 2 300 8000"; echo "KW STOP 2 12000 18000"; echo "KW STOP 2 90000 96000"; sleep 30`
+ 	was, wasNow, wasStop := pryonHelperCmd, pryonPropsNow, pryonStop
+ 	defer func() { pryonHelperCmd, pryonPropsNow, pryonStop = was, wasNow, wasStop }()
+-	pryonHelperCmd = func(string) *exec.Cmd {
++	pryonHelperCmd = func(string, []string) *exec.Cmd {
+ 		cmd := exec.Command("/bin/sh", "-c", script)
+ 		cmd.Env = []string{"PATH=/usr/bin:/bin"}
+ 		return cmd
+@@ -222,3 +222,61 @@ func TestPryonHelperStopReal(t *testing.T) {
+ 		t.Fatalf("%d wakes and %d stops, want %d each", wakes, len(stops), times)
+ 	}
+ }
++
++// TestPryonHelperAligned: with an aligner, an accept is held until the helper says where its request starts, and the
++// wake is reported with that start; with no answer it is reported 1.5 s past Amazon's end with the fallback; "Alexa,
++// stop" over music while it is held opens no turn.
++func TestPryonHelperAligned(t *testing.T) {
++	was, wasNow, wasStop, wasAlign := pryonHelperCmd, pryonPropsNow, pryonStop, pryonAlignArgs
++	defer func() { pryonHelperCmd, pryonPropsNow, pryonStop, pryonAlignArgs = was, wasNow, wasStop, wasAlign }()
++	pryonAlignArgs = func(string) []string { return []string{"-a", "/wakealign/alexa-en-US.wa"} }
++	stops := make(chan struct{}, 4)
++	pryonStop = func() { stops <- struct{}{} }
++	pryonPropsNow = func() pryonProps { return pryonProps{music: true} }
++	for _, c := range []struct {
++		name, lines      string
++		wakes            int
++		earliest, latest time.Duration // when the wake may come
++		start            int64         // the request's start on the helper's count, as reported
++	}{
++		{"aligned", `echo "KW ALEXA 2 300 8000"; sleep 0.5; echo "AL 8000 10400 1 140"`, 1, 850 * time.Millisecond, 1500 * time.Millisecond, 10400},
++		{"no answer", `echo "KW ALEXA 2 300 8000"`, 1, 1700 * time.Millisecond, 2600 * time.Millisecond, 8000 - pryonFallback},
++		{"stop takes it", `echo "KW ALEXA 2 300 8000"; echo "KW STOP 2 12000 18000"; sleep 0.5; echo "AL 8000 10400 1 140"`, 0, 0, 0, 0},
++	} {
++		t.Run(c.name, func(t *testing.T) {
++			script := `cat > /dev/null & cat <&3 > /dev/null & echo READY; sleep 0.4; ` + c.lines + `; sleep 30`
++			pryonHelperCmd = func(string, []string) *exec.Cmd {
++				cmd := exec.Command("/bin/sh", "-c", script)
++				cmd.Env = []string{"PATH=/usr/bin:/bin"}
++				return cmd
++			}
++			be, _ := newPryonBackend()
++			b := be.(*pryonBackend)
++			defer b.close()
++			if err := b.load(wake.Model{ID: "amazon_alexa", Phrase: "Alexa (Amazon)", Path: "/r/system/local/models/keyword/en-US/ALEXA/pryon.manifest"}); err != nil {
++				t.Fatal(err)
++			}
++			frame, wakes, began := make([]int16, 320), 0, time.Now()
++			for end := began.Add(3 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
++				s, _ := b.feed(frame)
++				if s["amazon_alexa"] != 1 {
++					continue
++				}
++				wakes++
++				if at := time.Since(began); at < c.earliest || at > c.latest {
++					t.Errorf("woke after %v, want between %v and %v", at, c.earliest, c.latest)
++				}
++				want := time.Now().Add(-time.Duration(int64(b.total)-c.start) * time.Second / pryonRate)
++				if got, ok := takeSpeechFrom("amazon_alexa"); !ok || got.Sub(want).Abs() > 50*time.Millisecond {
++					t.Errorf("request starts %v off the reported start", got.Sub(want))
++				}
++			}
++			if wakes != c.wakes {
++				t.Fatalf("%d wakes, want %d", wakes, c.wakes)
++			}
++			for len(stops) > 0 {
++				<-stops
++			}
++		})
++	}
++}

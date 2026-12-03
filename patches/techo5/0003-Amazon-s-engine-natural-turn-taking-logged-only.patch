@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: technolexa <build@localhost>
 Date: Thu, 3 Dec 2026 15:55:09 +1300
-Subject: [PATCH 03/10] Amazon's engine: natural turn taking, logged only
+Subject: [PATCH 03/11] Amazon's engine: natural turn taking, logged only
 
 The firmware's Alexa model set (en-US ALEXA, nttfusionconfig/) also decides
 whether speech is meant for the device, for a follow-up without the wake

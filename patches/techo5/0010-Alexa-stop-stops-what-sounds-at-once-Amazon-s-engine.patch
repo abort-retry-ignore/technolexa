@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: technolexa <build@localhost>
 Date: Fri, 4 Dec 2026 10:08:30 +1300
-Subject: [PATCH 10/10] "Alexa, stop" stops what sounds at once (Amazon's
+Subject: [PATCH 10/11] "Alexa, stop" stops what sounds at once (Amazon's
  engine)
 
 The en-US ALEXA model set spots STOP for a moment after its own word.
