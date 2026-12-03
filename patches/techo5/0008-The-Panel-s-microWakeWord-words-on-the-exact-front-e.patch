@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: technolexa <build@localhost>
+Date: Thu, 3 Dec 2026 23:37:00 +1300
+Subject: [PATCH 8/8] The Panel's microWakeWord words on the exact front end
+
+technolexa wakes on Amazon's engine, so on the Panel only the stop and
+command words run on microWakeWord. The exact front end (mwwfront, the
+reference's own features) costs no more CPU than the approximate one, as
+TECHO5's maintainer noted (#795), and on the Echos' audio it scored the
+word better (replays, 2026-12-03). Like the Echo Dot 5's front_cannoli.go,
+front_panel.go makes it the Panel build's default; TECHO5_WAKE_FRONTEND
+still overrides it. A log line says which front end the microWakeWord
+backend runs on, so a device can be checked without a debugger.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ echod/internal/feature/detect/backends.go         |  1 +
+ echod/internal/feature/detect/front_other.go      |  2 +-
+ echod/internal/feature/detect/front_panel.go      | 10 ++++++++++
+ echod/internal/feature/detect/front_panel_test.go | 13 +++++++++++++
+ 4 files changed, 25 insertions(+), 1 deletion(-)
+ create mode 100644 echod/internal/feature/detect/front_panel.go
+ create mode 100644 echod/internal/feature/detect/front_panel_test.go
+
+diff --git a/echod/internal/feature/detect/backends.go b/echod/internal/feature/detect/backends.go
+index e4b6e40c..0ff28de5 100644
+--- a/echod/internal/feature/detect/backends.go
++++ b/echod/internal/feature/detect/backends.go
+@@ -51,6 +51,7 @@ func newBackend(k wake.Kind) (backend, error) {
+ 		}
+ 		return &owwBackend{front: front, scores: map[string]float64{}}, nil
+ 	}
++	slog.Info("wake words on microWakeWord", "front_end", map[bool]string{true: "exact", false: "approximate"}[ExactFrontEnd])
+ 	return newMicroBackend(ExactFrontEnd), nil
+ }
+ 
+diff --git a/echod/internal/feature/detect/front_other.go b/echod/internal/feature/detect/front_other.go
+index 0397b31d..a91dcc97 100644
+--- a/echod/internal/feature/detect/front_other.go
++++ b/echod/internal/feature/detect/front_other.go
+@@ -1,4 +1,4 @@
+-//go:build !dot || !cannoli
++//go:build !panel && (!dot || !cannoli)
+ 
+ package detect
+ 
+diff --git a/echod/internal/feature/detect/front_panel.go b/echod/internal/feature/detect/front_panel.go
+new file mode 100644
+index 00000000..d5dc8b5f
+--- /dev/null
++++ b/echod/internal/feature/detect/front_panel.go
+@@ -0,0 +1,10 @@
++//go:build panel
++
++package detect
++
++// exactByDefault: the Panel scores its microWakeWord words on the exact front end (ExactFrontEnd). technolexa
++// (TECHO5 Panel on an Echo's own Fire OS) wakes on Amazon's engine, so only the stop and command words run on
++// microWakeWord here, and the exact front end costs no more CPU than the approximate one (TECHO5 #795, the
++// maintainer); on the Echos' audio it scored the word better (replays, 2026-12-03). TECHO5_WAKE_FRONTEND=approx
++// is still the way back.
++const exactByDefault = true
+diff --git a/echod/internal/feature/detect/front_panel_test.go b/echod/internal/feature/detect/front_panel_test.go
+new file mode 100644
+index 00000000..725113fb
+--- /dev/null
++++ b/echod/internal/feature/detect/front_panel_test.go
+@@ -0,0 +1,13 @@
++//go:build panel
++
++package detect
++
++import "testing"
++
++// TestThePanelWakesOnTheExactFrontEnd: the Panel's microWakeWord words (technolexa: the stop and command words) run on
++// the exact front end unless TECHO5_WAKE_FRONTEND says otherwise.
++func TestThePanelWakesOnTheExactFrontEnd(t *testing.T) {
++	if !exactByDefault || !exactFrontEnd("", exactByDefault) || exactFrontEnd("approx", exactByDefault) {
++		t.Fatal("the Panel's default is not the exact front end, or the environment no longer overrides it")
++	}
++}

@@ -43,6 +43,7 @@ After `pm install -r` (see [updating.md](updating.md)), watch `logcat -s techo5`
 
 | Check | How, remotely | Expect in the log |
 |---|---|---|
+| microWakeWord's front end (0008) | — | `wake words on microWakeWord front_end=exact` |
 | The engine is up | — | `wake word on Amazon's engine id=amazon_alexa`, then the wake word select still "Alexa (Amazon)" in Home Assistant |
 | Listening mode (0006) | Start a turn from Home Assistant: `assist_satellite.start_conversation` on the device's satellite with `preannounce: false` (with its volume at 0 it stays silent; an empty `start_message` makes HA's text-to-speech answer 500, which is harmless) | `Amazon's front end: listening mode on=true` when the turn opens, `on=false` when it ends |
 | What plays (0005) | Play something on the device's media player at volume 0 (`media_player.play_media` with `media-source://tts/<tts entity>?message=…`), or set a one-off alarm two minutes ahead with the ring volume at 0 (`esphome.<node>_alarm_set`), stop it with the device's "Stop alarm or timer" button and delete it (`esphome.<node>_alarm_delete`) | `Amazon's engine: told what plays music=true …`, `alarm=true` while it rings, back to `false` |
