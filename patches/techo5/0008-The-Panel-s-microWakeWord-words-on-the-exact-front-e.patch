@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: technolexa <build@localhost>
 Date: Thu, 3 Dec 2026 23:37:00 +1300
-Subject: [PATCH 8/8] The Panel's microWakeWord words on the exact front end
+Subject: [PATCH 8/9] The Panel's microWakeWord words on the exact front end
 
 technolexa wakes on Amazon's engine, so on the Panel only the stop and
 command words run on microWakeWord. The exact front end (mwwfront, the

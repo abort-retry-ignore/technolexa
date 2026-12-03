@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: technolexa <build@localhost>
 Date: Thu, 3 Dec 2026 15:55:10 +1300
-Subject: [PATCH 4/8] Amazon's engine: a decoder that ends itself is made
+Subject: [PATCH 4/9] Amazon's engine: a decoder that ends itself is made
  again, not dropped
 
 libpryon ends a decoder after too many detections in a short time ("Defensively

@@ -2,7 +2,7 @@
  * pryon_stream: the Echo's own wake word engine (libpryon.so + a model set from the owner's firmware) on a live
  * stream: 16 kHz mono s16le on stdin, one line per result on stdout (2026-12-03). Research tool for technolexa.
  *
- *   pryon_stream [-m manifest] [-M ntt-mode] [-p name=value]...
+ *   pryon_stream [-m manifest] [-M ntt-mode] [-p name=value]... [-c fd] [-v]
  *
  *   KW <keyword> <type> <begin> <end>   a result: type 2 accept, 0 a candidate the classifier rejected (TECHO5
  *                                       Panel's "near miss"); begin/end in samples from the stream's start
@@ -10,6 +10,8 @@
  *                                       it was made again (at most once a second while that fails)
  *   READY / END <samples>               the decoder is ready; stdin ended
  *
+ * -c reads client properties from fd while it runs, one "name=value" line each (non-blocking, between blocks): a
+ *    new value is pushed to the decoder at once and kept for any decoder made later (TECHO5's Linux backend).
  * -v writes all of the library's log to stderr (a near miss's line names the accept threshold in use).
  * -p sets a client property on every decoder made (as stock and echo-dot-assist do; repeatable, up to 8): the model's
  * accept threshold drops while one it names equals 1 (en-US ALEXA: AudioPlayerState, audio_playback, AlarmState).
@@ -20,6 +22,7 @@
  *   armv7a-linux-androideabi21-clang -O2 -fPIE -pie -o pryon_stream pryon_stream.c -ldl
  */
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -46,10 +49,41 @@ typedef struct { const char *name; uint32_t pad; int64_t value; } Prop;      /* 
 typedef struct { uint32_t one; const Prop *property; } PropEvent;            /* one must be 1 */
 static int (*PushProps)(const char *, const PropEvent *, uint32_t);
 static Prop props[8]; static unsigned nprops;
+static char propnames[8][32];
 static void push_props(const char *dec) {
     PropEvent ev[8];
     for (unsigned i = 0; i < nprops; i++) { ev[i].one = 1; ev[i].property = &props[i]; }
     if (nprops && PushProps(dec, ev, nprops)) fprintf(stderr, "client properties refused\n");
+}
+/* "name=value": that property set (replaced by name), kept for every decoder made later; 1 if it was new or changed */
+static int set_prop(const char *kv) {
+    const char *eq = strchr(kv, '=');
+    size_t n = eq ? (size_t)(eq - kv) : 0;
+    if (!eq || !n || n >= sizeof propnames[0]) return 0;
+    long long v = strtoll(eq + 1, NULL, 10);
+    unsigned i;
+    for (i = 0; i < nprops && (strlen(propnames[i]) != n || strncmp(propnames[i], kv, n)); i++) ;
+    if (i == nprops) {
+        if (nprops == 8) return 0;
+        memcpy(propnames[i], kv, n); propnames[i][n] = 0; props[i].name = propnames[i]; nprops++;
+    } else if (props[i].value == v) return 0;
+    props[i].value = v;
+    return 1;
+}
+/* whatever whole lines the control fd has now: set, and pushed to the live decoder when any changed */
+static int ctl = -1; static char cbuf[256]; static size_t clen;
+static void read_ctl(const char *dec, int dead) {
+    ssize_t r; int changed = 0;
+    while (ctl >= 0 && clen < sizeof cbuf - 1 && (r = read(ctl, cbuf + clen, sizeof cbuf - 1 - clen)) > 0) {
+        clen += r; cbuf[clen] = 0;
+        char *nl;
+        while ((nl = memchr(cbuf, '\n', clen))) {
+            *nl = 0; changed |= set_prop(cbuf);
+            clen -= (size_t)(nl + 1 - cbuf); memmove(cbuf, nl + 1, clen);
+        }
+    }
+    if (clen == sizeof cbuf - 1) clen = 0;                   /* a line too long for any property: dropped */
+    if (changed && !dead) push_props(dec);
 }
 
 static uint64_t base; /* the stream's sample at which the current decoder started */
@@ -78,16 +112,15 @@ static long long now_ms(void) {
 int main(int argc, char **argv) {
     const char *manifest = "/system/local/models/keyword/en-US/ALEXA/pryon.manifest", *ms = "stream-ms";
     char dec[32]; int mode = 0, opt, serial = 0, dead = 0, restarts = 0; long long next = 0;
-    while ((opt = getopt(argc, argv, "m:M:p:v")) != -1) {
+    while ((opt = getopt(argc, argv, "m:M:p:c:v")) != -1) {
         if (opt == 'm') manifest = optarg;
         else if (opt == 'M') mode = atoi(optarg);
         else if (opt == 'v') verbose = 1;
-        else if (opt == 'p' && nprops < 8 && strchr(optarg, '=')) {
-            char *eq = strchr(optarg, '='); *eq = 0;
-            props[nprops].name = optarg; props[nprops++].value = strtoll(eq + 1, NULL, 10);
-        }
-        else { fprintf(stderr, "usage: %s [-m manifest] [-M ntt-mode] [-p name=value]... < s16le-16k-mono\n", argv[0]); return 1; }
+        else if (opt == 'p' && strchr(optarg, '=')) set_prop(optarg);
+        else if (opt == 'c') ctl = atoi(optarg);
+        else { fprintf(stderr, "usage: %s [-m manifest] [-M ntt-mode] [-p name=value]... [-c fd] [-v] < s16le-16k-mono\n", argv[0]); return 1; }
     }
+    if (ctl >= 0) fcntl(ctl, F_SETFL, fcntl(ctl, F_GETFL) | O_NONBLOCK);
     void *h = dlopen("/system/lib/libpryon.so", RTLD_NOW);
     if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 2; }
     SetLog = sym(h, "PryonApi_SetLoggingCallback"); SetEnum = sym(h, "PryonApi_SetEnumeratedResultCallback");
@@ -115,6 +148,7 @@ int main(int argc, char **argv) {
         uint32_t n = got / 2;
         if (!n) break;
         total += n;
+        read_ctl(dec, dead);
         if (!dead && !Push(dec, at, buf, n)) { at += n; continue; }
         /* refused (the guard ended the decoder) or none since: made again, on the loaded model set, from the next
          * block on; at most once a second */

@@ -1,0 +1,571 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: technolexa <build@localhost>
+Date: Fri, 4 Dec 2026 07:33:58 +1300
+Subject: [PATCH 9/9] Amazon's engine on TECHO5 Linux, through a helper
+
+The Android backend loads the firmware's libpryon.so in-process; TECHO5
+Linux (musl, no cgo) cannot, so on Linux each Amazon wake word runs it in
+a helper process: technolexa's tools/pryon_stream, chrooted in a folder
+holding the Echo's own firmware /system (wake.PryonRoot: TECHO5_PRYON_ROOT,
+default /data/amzn-test). Audio to its stdin, one line per result back.
+The firmware's words are listed only where that folder has them, so a
+Linux build without it behaves as before.
+
+As the Android backend: only the word's own keyword wakes ("Alexa,
+stop" is one wake), and the engine is told what plays (AudioPlayerState,
+audio_playback, AlarmState) over the helper's control fd; no aligner (a
+cgo library): the request starts 100 ms before Amazon's end. A helper
+that ends is started again (at most every 10 s), the engine's own
+decoder restarts are the helper's.
+
+Checked: a stand-in helper (STOP then ALEXA then a near miss: one wake,
+one near miss; what plays delivered; a helper that ends started again),
+and the firmware's libpryon under qemu (TestPryonHelperReal: a quiet
+"Alexa", one wake, reported 180 ms after its end). Upstream's detect
+and wake tests pass on Linux.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../feature/detect/pryon_helper_linux.go      | 333 ++++++++++++++++++
+ .../feature/detect/pryon_helper_linux_test.go | 125 +++++++
+ echod/internal/feature/detect/pryon_other.go  |   2 +-
+ echod/internal/lib/wake/firmware_linux.go     |  22 ++
+ echod/internal/lib/wake/firmware_none.go      |   2 +-
+ echod/internal/lib/wake/firmware_pryon.go     |   5 +-
+ 6 files changed, 485 insertions(+), 4 deletions(-)
+ create mode 100644 echod/internal/feature/detect/pryon_helper_linux.go
+ create mode 100644 echod/internal/feature/detect/pryon_helper_linux_test.go
+ create mode 100644 echod/internal/lib/wake/firmware_linux.go
+
+diff --git a/echod/internal/feature/detect/pryon_helper_linux.go b/echod/internal/feature/detect/pryon_helper_linux.go
+new file mode 100644
+index 00000000..ca6f5080
+--- /dev/null
++++ b/echod/internal/feature/detect/pryon_helper_linux.go
+@@ -0,0 +1,333 @@
++//go:build linux && !android
++
++package detect
++
++// Amazon's Pryon on TECHO5 Linux. The engine is an Echo's own firmware library (bionic, for Fire OS), which a musl
++// build without cgo cannot load, so each wake word runs it in a helper process: technolexa's tools/pryon_stream, in a
++// chroot holding the firmware's /system (wake.PryonRoot; /proc, /sys and /dev bound in by whoever made it). The audio
++// goes to the helper's stdin, its results come back one line each:
++//
++//	KW <keyword> <type> <begin> <end>   type 2 an accept, 0 a near miss; samples from the helper's start
++//	RESTART <n> ok|failed               the engine ended its decoder after a burst of wakes, and the helper made it again
++//	READY, END <n>
++//
++// It is the Android backend (pryon_android.go) without the aligner (a cgo library): the request starts pryonFallback
++// before Amazon's end. Only the word's own keyword wakes ("Alexa, stop" is one wake, as patch 0007 there), and the engine
++// is told what plays (AudioPlayerState, audio_playback, AlarmState) over the helper's control fd, as patch 0005 there.
++// Where it runs on TECHO5's External ASP output (Amazon's front end through FrankenASP), it decides as on the Echo's
++// own Fire OS.
++
++import (
++	"bufio"
++	"encoding/binary"
++	"fmt"
++	"io"
++	"log/slog"
++	"os"
++	"os/exec"
++	"strconv"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	"github.com/HuskerMinion/techo5/echod/internal/feature/media"
++	"github.com/HuskerMinion/techo5/echod/internal/feature/ring"
++	"github.com/HuskerMinion/techo5/echod/internal/lib/wake"
++)
++
++const (
++	pryonRate        = 16000
++	pryonFallback    = pryonRate / 10 // the request starts 100 ms before Amazon's end
++	pryonPropsEvery  = pryonRate / 4  // what plays is asked every quarter second of audio
++	pryonHelperQueue = 100            // frames waiting for the helper (2 s); more are dropped and counted
++
++	pryonHelperName = "/pryon_stream" // in the chroot
++	pryonAccept     = 2
++	pryonNearMissKW = 0
++)
++
++// pryonHelperAgain: a helper that ended is started again at most this often. A var, for tests.
++var pryonHelperAgain = 10 * time.Second
++
++// pryonHelperCmd is the helper for a model set (its manifest's path inside the chroot), its control fd being 3. A var,
++// for tests; TECHO5_PRYON_HELPER replaces "chroot <root> /pryon_stream" with a command of its own (a sandbox on a PC).
++var pryonHelperCmd = func(manifest string) *exec.Cmd {
++	args := []string{"/usr/sbin/chroot", wake.PryonRoot(), pryonHelperName}
++	if h := os.Getenv("TECHO5_PRYON_HELPER"); h != "" {
++		args = strings.Fields(h)
++	}
++	args = append(args, "-m", manifest, "-c", "3")
++	cmd := exec.Command(args[0], args[1:]...)
++	cmd.Env = []string{"LD_LIBRARY_PATH=/system/lib:/vendor/lib", "ANDROID_ROOT=/system", "ANDROID_DATA=/data", "PATH=/system/bin"}
++	return cmd
++}
++
++// pryonProps is what the Echo plays, as the engine's client properties name it.
++type pryonProps struct{ music, speech, alarm bool }
++
++// pryonPropsNow is what plays now. A var, for tests, which have no player.
++var pryonPropsNow = func() pryonProps {
++	p := media.Get()
++	if p.Muted() {
++		return pryonProps{alarm: ring.IsSounding()}
++	}
++	return pryonProps{music: p.Audible(), speech: p.Speaking(), alarm: ring.IsSounding()}
++}
++
++type propsPoll struct{ fed, last atomic.Uint64 }
++
++func (q *propsPoll) due(n int) (pryonProps, bool) {
++	fed := q.fed.Add(uint64(n))
++	if fed-q.last.Load() < pryonPropsEvery {
++		return pryonProps{}, false
++	}
++	q.last.Store(fed)
++	return pryonPropsNow(), true
++}
++
++type pryonEvent struct {
++	kw         string
++	kind       int
++	begin, end uint64
++}
++
++// pryonHelper is one wake word's helper process.
++type pryonHelper struct {
++	id, keyword, manifest string
++	cmd                   *exec.Cmd
++	ctl                   *os.File
++	frames                chan []int16
++	base                  uint64 // the backend's count when the helper started: its sample 0
++	dropped               atomic.Uint64
++	ended                 atomic.Bool
++	started               time.Time
++
++	mu     sync.Mutex
++	events []pryonEvent
++}
++
++type pryonBackend struct {
++	mu     sync.Mutex
++	words  map[string]*pryonHelper
++	scores map[string]float64
++	total  uint64
++	props  pryonProps
++	poll   propsPoll
++}
++
++func newPryonBackend() (backend, error) {
++	return &pryonBackend{words: map[string]*pryonHelper{}, scores: map[string]float64{}}, nil
++}
++
++func (b *pryonBackend) load(m wake.Model) error {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	if h, ok := b.words[m.ID]; ok {
++		h.stop()
++		delete(b.words, m.ID)
++	}
++	manifest := strings.TrimPrefix(m.Path, wake.PryonRoot())
++	h := &pryonHelper{id: m.ID, keyword: pryonKeyword(m.Path), manifest: manifest}
++	if err := b.start(h); err != nil {
++		return fmt.Errorf("wake: Amazon's engine (helper) for %s: %w", m.ID, err)
++	}
++	b.words[m.ID] = h
++	slog.Info("wake word on Amazon's engine", "id", m.ID, "phrase", m.Phrase, "model", manifest, "helper", true)
++	return nil
++}
++
++// start runs the helper, with what plays as last asked.
++func (b *pryonBackend) start(h *pryonHelper) error {
++	cmd := pryonHelperCmd(h.manifest)
++	r, w, err := os.Pipe()
++	if err != nil {
++		return err
++	}
++	cmd.ExtraFiles = []*os.File{r}
++	in, err := cmd.StdinPipe()
++	if err != nil {
++		r.Close()
++		w.Close()
++		return err
++	}
++	out, err := cmd.StdoutPipe()
++	if err != nil {
++		r.Close()
++		w.Close()
++		return err
++	}
++	errp, _ := cmd.StderrPipe()
++	if err := cmd.Start(); err != nil {
++		r.Close()
++		w.Close()
++		return err
++	}
++	r.Close()
++	h.cmd, h.ctl, h.frames, h.base, h.started = cmd, w, make(chan []int16, pryonHelperQueue), b.total, time.Now()
++	h.ended.Store(false)
++	h.dropped.Store(0)
++	h.tell(b.props)
++	go h.write(in, h.frames)
++	go h.read(out)
++	go func() {
++		sc := bufio.NewScanner(errp)
++		for sc.Scan() {
++			if t := sc.Text(); !strings.Contains(t, "DT_FLAGS") && !strings.Contains(t, "tzdata") {
++				slog.Warn("Amazon's engine (helper)", "id", h.id, "said", t)
++			}
++		}
++	}()
++	go func() {
++		err := cmd.Wait()
++		h.ended.Store(true)
++		slog.Warn("Amazon's engine (helper) ended", "id", h.id, "err", fmt.Sprint(err))
++	}()
++	return nil
++}
++
++// write feeds the helper from frames, its own channel (a restart gives the helper a new one), until stop closes it.
++func (h *pryonHelper) write(in io.WriteCloser, frames <-chan []int16) {
++	defer in.Close()
++	buf := make([]byte, 0, 2*pryonRate/50)
++	for f := range frames {
++		buf = buf[:0]
++		for _, s := range f {
++			buf = binary.LittleEndian.AppendUint16(buf, uint16(s))
++		}
++		if _, err := in.Write(buf); err != nil {
++			for range frames { // the helper is gone: drain until stop
++			}
++			return
++		}
++	}
++}
++
++func (h *pryonHelper) read(out io.Reader) {
++	sc := bufio.NewScanner(out)
++	for sc.Scan() {
++		f := strings.Fields(sc.Text())
++		switch {
++		case len(f) == 5 && f[0] == "KW":
++			kind, _ := strconv.Atoi(f[2])
++			begin, _ := strconv.ParseUint(f[3], 10, 64)
++			end, _ := strconv.ParseUint(f[4], 10, 64)
++			h.mu.Lock()
++			h.events = append(h.events, pryonEvent{f[1], kind, begin, end})
++			h.mu.Unlock()
++		case len(f) > 0 && f[0] == "RESTART":
++			slog.Warn("Amazon's engine ended its decoder; the helper made it again", "id", h.id, "said", strings.Join(f[1:], " "))
++		case len(f) > 0 && f[0] == "READY":
++			slog.Info("Amazon's engine (helper) ready", "id", h.id, "after_ms", time.Since(h.started).Milliseconds())
++		}
++	}
++}
++
++// tell gives the helper what plays; a helper that is gone hears nothing.
++func (h *pryonHelper) tell(p pryonProps) {
++	if h.ctl == nil {
++		return
++	}
++	b := func(v bool) int {
++		if v {
++			return 1
++		}
++		return 0
++	}
++	fmt.Fprintf(h.ctl, "AudioPlayerState=%d\naudio_playback=%d\nAlarmState=%d\n", b(p.music), b(p.music || p.speech), b(p.alarm))
++}
++
++func (h *pryonHelper) stop() {
++	if h.frames != nil {
++		close(h.frames)
++		h.frames = nil
++	}
++	if h.ctl != nil {
++		h.ctl.Close()
++		h.ctl = nil
++	}
++	if h.cmd != nil && h.cmd.Process != nil && !h.ended.Load() {
++		h.cmd.Process.Kill()
++	}
++}
++
++func (b *pryonBackend) unload(id string) {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	if h, ok := b.words[id]; ok {
++		h.stop()
++		delete(b.words, id)
++		delete(b.scores, id)
++	}
++}
++
++func (b *pryonBackend) feed(frame []int16) (map[string]float64, bool) {
++	want, ask := b.poll.due(len(frame)) // the player and the ring asked outside the lock
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	if ask && want != b.props {
++		slog.Info("Amazon's engine: told what plays", "music", want.music, "reply", want.speech, "alarm", want.alarm)
++		b.props = want
++		for _, h := range b.words {
++			h.tell(want)
++		}
++	}
++	b.total += uint64(len(frame))
++	for id, h := range b.words {
++		b.scores[id] = 0
++		if h.ended.Load() {
++			if time.Since(h.started) >= pryonHelperAgain {
++				h.stop()
++				if err := b.start(h); err != nil {
++					slog.Error("Amazon's engine (helper) could not start again", "id", id, "err", err)
++					h.started = time.Now()
++				}
++			}
++			continue
++		}
++		select {
++		case h.frames <- append([]int16(nil), frame...):
++		default:
++			if h.dropped.Add(uint64(len(frame))) == uint64(len(frame)) {
++				slog.Warn("Amazon's engine (helper) is behind: audio dropped", "id", id)
++			}
++		}
++		h.mu.Lock()
++		evs := h.events
++		h.events = nil
++		h.mu.Unlock()
++		for _, e := range evs {
++			if !pryonOwnKeyword(h.keyword, e.kw) {
++				if e.kind == pryonAccept {
++					slog.Info("Amazon's engine: another keyword of the set, not a wake", "id", id, "keyword", e.kw)
++				}
++				continue
++			}
++			end := h.base + e.end + h.dropped.Load()
++			lag := float64(int64(b.total)-int64(end)) / 16
++			switch e.kind {
++			case pryonAccept:
++				slog.Info("Amazon's engine: accept", "id", id, "word_ms", float64(e.end-e.begin)/16, "reported_after_ms", lag)
++				at := int64(end) - pryonFallback
++				ago := time.Duration(int64(b.total)-at) * time.Second / pryonRate
++				setSpeechFrom(id, time.Now().Add(-ago))
++				b.scores[id] = 1
++			case pryonNearMissKW:
++				b.scores[id] = max(b.scores[id], NearMiss)
++				slog.Info("Amazon's engine: near miss", "id", id, "reported_after_ms", lag)
++			}
++		}
++	}
++	return b.scores, true
++}
++
++func (b *pryonBackend) failed() []string { return nil }
++
++func (b *pryonBackend) close() {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	for id, h := range b.words {
++		h.stop()
++		delete(b.words, id)
++	}
++}
+diff --git a/echod/internal/feature/detect/pryon_helper_linux_test.go b/echod/internal/feature/detect/pryon_helper_linux_test.go
+new file mode 100644
+index 00000000..0eefca57
+--- /dev/null
++++ b/echod/internal/feature/detect/pryon_helper_linux_test.go
+@@ -0,0 +1,125 @@
++//go:build linux && !android
++
++package detect
++
++import (
++	"os"
++	"os/exec"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/HuskerMinion/techo5/echod/internal/lib/wake"
++)
++
++// TestPryonHelper: a stand-in for tools/pryon_stream reports STOP, then the word, then a near miss. Only the word
++// wakes, once; the near miss is one; what plays reaches the helper's control fd; a helper that ends is started again.
++func TestPryonHelper(t *testing.T) {
++	dir := t.TempDir()
++	script := `cat > /dev/null & cat <&3 >> "$CTL" & echo READY; sleep 0.2
++echo "KW STOP 2 100 200"; echo "KW ALEXA 2 300 8000"; sleep 0.2; echo "KW ALEXA 0 9000 9500"; sleep "${HOLD:-30}"`
++	was, wasNow, wasAgain := pryonHelperCmd, pryonPropsNow, pryonHelperAgain
++	defer func() { pryonHelperCmd, pryonPropsNow, pryonHelperAgain = was, wasNow, wasAgain }()
++	hold := "30"
++	pryonHelperCmd = func(manifest string) *exec.Cmd {
++		cmd := exec.Command("/bin/sh", "-c", script)
++		cmd.Env = []string{"CTL=" + filepath.Join(dir, "ctl"), "HOLD=" + hold, "PATH=/usr/bin:/bin"}
++		return cmd
++	}
++	playing := false
++	pryonPropsNow = func() pryonProps { return pryonProps{music: playing} }
++
++	be, _ := newPryonBackend()
++	b := be.(*pryonBackend)
++	defer b.close()
++	if err := b.load(wake.Model{ID: "amazon_alexa", Phrase: "Alexa (Amazon)", Path: "/r/system/local/models/keyword/en-US/ALEXA/pryon.manifest"}); err != nil {
++		t.Fatal(err)
++	}
++	wakes, near := 0, 0
++	frame := make([]int16, 320)
++	feed := func(d time.Duration) {
++		for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
++			s, _ := b.feed(frame)
++			switch s["amazon_alexa"] {
++			case 1:
++				wakes++
++			case NearMiss:
++				near++
++			}
++		}
++	}
++	feed(time.Second)
++	if wakes != 1 || near != 1 {
++		t.Fatalf("%d wakes and %d near misses, want 1 and 1 (STOP is no wake)", wakes, near)
++	}
++	playing = true
++	feed(500 * time.Millisecond)
++	ctl, _ := os.ReadFile(filepath.Join(dir, "ctl"))
++	if !strings.Contains(string(ctl), "AudioPlayerState=1\naudio_playback=1\nAlarmState=0\n") {
++		t.Fatalf("what plays did not reach the helper: %q", ctl)
++	}
++
++	// a helper that ends is started again, and wakes again
++	hold, pryonHelperAgain = "0", 300*time.Millisecond
++	b.unload("amazon_alexa")
++	if err := b.load(wake.Model{ID: "amazon_alexa", Phrase: "Alexa (Amazon)", Path: "/r/system/local/models/keyword/en-US/ALEXA/pryon.manifest"}); err != nil {
++		t.Fatal(err)
++	}
++	wakes = 0
++	feed(2 * time.Second)
++	if wakes < 2 {
++		t.Fatalf("%d wakes over two runs of an ending helper, want at least 2", wakes)
++	}
++}
++
++// TestPryonHelperReal: the real helper and the firmware's libpryon (a sandbox on a PC, or the Echo itself) on a
++// recording with the word in it, fed at the pace audio comes: it wakes. Runs only where given:
++//
++//	TECHO5_PRYON_ROOT    the folder with the firmware's /system (and /pryon_stream)
++//	TECHO5_PRYON_HELPER  how to run the helper there, when not "chroot <root> /pryon_stream" (bwrap + qemu-arm on a PC)
++//	TECHO5_PRYON_WORD_WAV a 16 kHz mono 16-bit recording with the word in it once
++func TestPryonHelperReal(t *testing.T) {
++	wav := os.Getenv("TECHO5_PRYON_WORD_WAV")
++	if wav == "" || os.Getenv("TECHO5_PRYON_ROOT") == "" {
++		t.Skip("TECHO5_PRYON_ROOT and TECHO5_PRYON_WORD_WAV not given")
++	}
++	raw, err := os.ReadFile(wav)
++	if err != nil || len(raw) < 44 {
++		t.Fatal("no recording", err)
++	}
++	pcm := raw[44:]
++	samples := make([]int16, len(pcm)/2)
++	for i := range samples {
++		samples[i] = int16(uint16(pcm[2*i]) | uint16(pcm[2*i+1])<<8)
++	}
++	was := pryonPropsNow
++	defer func() { pryonPropsNow = was }()
++	pryonPropsNow = func() pryonProps { return pryonProps{} }
++	be, _ := newPryonBackend()
++	b := be.(*pryonBackend)
++	defer b.close()
++	manifest := filepath.Join(wake.PryonRoot(), "system/local/models/keyword/en-US/ALEXA/pryon.manifest")
++	if err := b.load(wake.Model{ID: "amazon_alexa", Phrase: "Alexa (Amazon)", Path: manifest}); err != nil {
++		t.Fatal(err)
++	}
++	time.Sleep(3 * time.Second) // the model set loads before audio counts
++	wakes := 0
++	start := time.Now()
++	for at := 0; at+320 <= len(samples)+2*pryonRate; at += 320 {
++		if d := time.Until(start.Add(time.Duration(at) * time.Second / pryonRate)); d > 0 {
++			time.Sleep(d)
++		}
++		in := make([]int16, 320)
++		if at+320 <= len(samples) {
++			in = samples[at : at+320]
++		}
++		if s, _ := b.feed(in); s["amazon_alexa"] == 1 {
++			wakes++
++		}
++	}
++	t.Logf("%d wakes", wakes)
++	if wakes != 1 {
++		t.Fatalf("%d wakes, want 1", wakes)
++	}
++}
+diff --git a/echod/internal/feature/detect/pryon_other.go b/echod/internal/feature/detect/pryon_other.go
+index f68eb8c2..a4d4c73d 100644
+--- a/echod/internal/feature/detect/pryon_other.go
++++ b/echod/internal/feature/detect/pryon_other.go
+@@ -1,4 +1,4 @@
+-//go:build !(android && arm && cgo)
++//go:build !((android && arm && cgo) || (linux && !android))
+ 
+ package detect
+ 
+diff --git a/echod/internal/lib/wake/firmware_linux.go b/echod/internal/lib/wake/firmware_linux.go
+new file mode 100644
+index 00000000..28358185
+--- /dev/null
++++ b/echod/internal/lib/wake/firmware_linux.go
+@@ -0,0 +1,22 @@
++//go:build linux && !android
++
++package wake
++
++import (
++	"os"
++	"path/filepath"
++)
++
++// PryonRoot is where TECHO5 Linux finds an Echo's own firmware for Amazon's engine: a folder holding that
++// firmware's /system (libpryon.so and the keyword model sets) and the helper /pryon_stream, which the Pryon backend
++// runs chrooted there (feature/detect/pryon_helper_linux.go). The owner copies it from their own Echo or its update
++// file; nothing of Amazon's comes with TECHO5. TECHO5_PRYON_ROOT names another; without one, no firmware word is
++// listed and nothing changes.
++func PryonRoot() string {
++	if r := os.Getenv("TECHO5_PRYON_ROOT"); r != "" {
++		return r
++	}
++	return "/data/amzn-test"
++}
++
++func init() { FirmwareRoot = filepath.Join(PryonRoot(), "system/local/models/keyword") }
+diff --git a/echod/internal/lib/wake/firmware_none.go b/echod/internal/lib/wake/firmware_none.go
+index 102d07e2..2005ea3f 100644
+--- a/echod/internal/lib/wake/firmware_none.go
++++ b/echod/internal/lib/wake/firmware_none.go
+@@ -1,4 +1,4 @@
+-//go:build !(android && arm && cgo)
++//go:build !((android && arm && cgo) || (linux && !android))
+ 
+ package wake
+ 
+diff --git a/echod/internal/lib/wake/firmware_pryon.go b/echod/internal/lib/wake/firmware_pryon.go
+index 2598d10b..0c2138ca 100644
+--- a/echod/internal/lib/wake/firmware_pryon.go
++++ b/echod/internal/lib/wake/firmware_pryon.go
+@@ -1,6 +1,7 @@
+-//go:build android && arm && cgo
++//go:build (android && arm && cgo) || (linux && !android)
+ 
+ package wake
+ 
+-// firmwareEngine: an ARMv7 Android build has the Pryon backend (feature/detect/pryon_android.go).
++// firmwareEngine: an ARMv7 Android build has the Pryon backend (feature/detect/pryon_android.go), and a Linux build
++// runs it through a helper in a chroot holding the firmware's /system (feature/detect/pryon_helper_linux.go).
+ const firmwareEngine = true
