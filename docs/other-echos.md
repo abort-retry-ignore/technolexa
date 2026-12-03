@@ -22,11 +22,20 @@ Only the Echo Show 5 1st gen (`checkers`, Fire OS 6574.1 build 8149) has run tec
 
 ## Echo Show 5 2nd gen (`cronos`)
 
-**Not tried on Fire OS.** It runs the same Fire OS 6574.1 family as `checkers` and the same SoC (MT8163). If echo-dot-assist supports it, technolexa should be close.
+**echo-dot-assist supports it; technolexa hasn't been tried on it yet (December 2026).** echo-dot-assist's `devices/cronos` page has it installed on one. It describes the model as the 1st gen with another mute-button driver and other speaker amplifiers:
+- the same platform (MT8163) and Fire OS build number (6574.1 NS65741/8149, but cronos's own image);
+- the same install, `scripts/setup.sh cronos`.
 
-Ours runs TECHO5 Linux instead. There, the option is [FrankenASP](https://github.com/dmit2k/frankenasp-v3)'s experimental cronos build (pre-release `cronos/v3.6-test1`, November 2026). It brings Amazon's microphone processing but not Amazon's wake word:
-- Firmware: validated only with Fire OS 6574.1 build 8151 (`13222532996`), extracted from the owner's own OTA.
-- One tester: stable, and fine close up with music playing, but its output reached Home Assistant about 20–25 dB quieter than TECHO5's own processing, and wakes from across the room got worse. The open Show 8 1st gen pull request fixed the same problem with +28 dB and a limiter.
+So requirements 1–5 should hold. Check these under the Panel:
+- **Buttons.** The volume keys, and the mute button (`gpio-privacy` driver on this model). The Panel passes no key events to TECHO5, so see what Android does with them.
+- **Speaker.** It is one of three amplifiers, depending on board revision. hassmic sets their gain; under the Panel, Android's volume path drives the speaker. Check loudness, the timer sound and Sendspin.
+- **Coming from TECHO5 Linux,** as ours would: the unlock (amonet-cronos) is already done, but TECHO5's installer reformatted `userdata` and wrote `boot`. echo-dot-assist's step 3 writes 8149's system image and wipes data from TWRP, which ends TECHO5 Linux on the device. **Take a raw backup of every partition except `cache` first** ([rollback.md](rollback.md)), and keep TECHO5's own backup folder.
+- **Firmware:** echo-dot-assist pins cronos 8149. FrankenASP's cronos helper (below) was validated on 8151: other files, so don't mix them.
+
+**The other way, which ours runs today:** TECHO5 Linux with [FrankenASP](https://github.com/dmit2k/frankenasp-v3)'s experimental cronos helper (pre-release `cronos/v3.6-test1`, validated with Fire OS 6574.1 build 8151's files). It brings Amazon's microphone processing:
+- Our recordings: it did not cost TECHO5's microWakeWord wakes. The output is 25–30 dB quieter, but microWakeWord's features normalise level.
+- One tester found far-field wakes worse.
+- Amazon's wake word can run there too, with a TECHO5 patch or with Home Assistant in the middle: [comparison.md](comparison.md) weighs it against technolexa.
 
 ## Echo Input (`cupcake`), Echo Dot 3 (`donut`), Echo Show 8 (`crown`, `athena`)
 

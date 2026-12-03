@@ -5,9 +5,12 @@ Each of these happened once. Don't repeat them.
 ## Audio and voice
 
 - **Double echo cancellation made the Echo deaf during its own sounds.** Amazon's processing had already removed a timer ring (played at −13…−20 dBFS, heard at −47…−59). TECHO5's canceller on top made things worse, and no wake or stop word scored during the ring. Fix: TECHO5's echo cancellation off.
-- **The wake tone clipped the request.** With its own canceller off, TECHO5 holds the microphones while the wake tone plays, and Fire OS plays it about 0.93 s late. STT got "10 seconds" for "set a timer for 10 seconds". Fix: wake word tone None.
+- **The wake tone clipped the request.** With its own canceller off, TECHO5 holds the microphones while the wake tone plays, and Fire OS plays it about 0.93 s late. STT got "10 seconds" for "set a timer for 10 seconds". Fix: wake word tone None. Even the Chirp tone, which nobody in the room heard, held the microphones: the whole request fell into the hold and STT got nothing.
 - **"-xa" leaked into speech-to-text** ("So what time is it?", "Lex, I'll set a timer"). Amazon's reported word end comes 100–300 ms early for some voices. A loudness-only "pause after the word" patch did nothing measurable: when it has to decide, only about 150 ms of audio after the reported end exists. The aligner (patch 0002) fixed it by holding the accept 0.5 s.
 - **Amazon's engine ends its own decoder after a burst of wake words.** libpryon refuses every push after "Defensively restarting Pryon decoder due to too many detection events in a short period of time"; the caller must make the decoder again (patch 0004). With the Show 5's en-US Alexa set it fired after 30 accepts in about 78 s (one "Alexa" every 2.6 s, replayed at real time); echo-dot-assist saw 12 on a Dot 3's set.
+- **A hum from what the Echo stands on.** A Show placed on a PC case picked up the case's vibration as a steady ~120 Hz tone, about 10 dB louder at the microphones than on a shelf. It was in every recording, silence included, and TECHO5's on-device end of speech (a loudness rule) never fired. Don't stand it on anything that vibrates.
+- **Replays faster than real time are worthless.** Amazon's engine decodes on threads of its own behind the pushes; fed a recording as fast as possible, it drops audio and accepts almost nothing. Feed replays at the pace audio comes on the Echo.
+- **TECHO5's leveling removes Amazon's metadata.** The request audio TECHO5 sends Home Assistant is leveled (about +20 dB), so recordings of it lose the front end's records in the samples' low bits. They're fine for speech-to-text work, but useless for replaying through Amazon's engine or turn taking. Record before TECHO5's gain for that.
 - **Silent replies.** HA's TTS URL pointed at an address outside the lockdown's private ranges, and the fetch timed out after 30 s. Fix: Streamed reply delivery, or a URL the Echo can reach.
 - **"1:09" spoken as "one to nine"** by Piper `en_US-hfc_male-medium`. That's the voice, not the Echo: minutes with a leading zero are misread.
 
@@ -26,6 +29,8 @@ Each of these happened once. Don't repeat them.
 ## Network
 
 - **hassmic's lockdown drops inbound LAN connections except a few ports.** Sendspin (8928) and the setup page (8181) are among the blocked. An earlier note claiming "every LAN port is admitted" was wrong.
+- **TECHO5's own house announcements, calls and Drop In don't reach a technolexa Echo.** TECHO5 sends them device to device on its web port, 8181, and hassmic's lockdown drops 8181 (and Sendspin's 8928) from the LAN: checked from another Echo, only 6053 answered. The Panel can still send them (outbound to private addresses is allowed). Home Assistant's own announcements (`assist_satellite.announce`, and the built-in "broadcast …" sentence) go over the ESPHome API on 6053 and do work. hassmic opens extra inbound ports only for its kiosk app's ESPHome and admin ports and a DLNA range; a setting for extra ports would have to come from echo-dot-assist.
+- **Home Assistant drops a second wake only when the phrase matches.** HA ignores a wake that arrives within 2 s of another with the same wake word phrase, whichever satellite sent it (`WAKE_WORD_COOLDOWN`). The Panel reports "Alexa (Amazon)". Two technolexa Echos therefore guard each other, but an Echo reporting another phrase for the same word (TECHO5's microWakeWord reports "Alexa") answers too.
 - **Probing HA's `/api/` without a token** logs "Login attempt failed" and can trigger a ban. Use `/manifest.json`.
 
 ## Process

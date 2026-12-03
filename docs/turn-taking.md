@@ -47,4 +47,24 @@ The mode is re-read every 2 s of audio, so it changes live. Each result is logge
 - **In conversation mode,** every accept had the speaker change detector rejecting (`SCD-`). Alexa-voice scores were 0.39–0.52.
 - **Amazon's wake word** woke 0 times on the same TV audio.
 - **Take-away:** on TV speech alone, conversation mode would take about 1 span in 7 inside a 6-second follow-up window. Listening and prompt mode accept nearly everything, so they need more context than audio.
-- **Not yet measured:** behaviour inside a real conversation (the same speaker following up with the TV on).
+
+## Does it help? (December 2026, conversation mode, logged only)
+
+Measured on the same Show 5, live, over two days, and in a voice session with one adult speaker:
+
+| Situation | Accepted as meant for the device |
+|---|---|
+| TV on, nobody talking to the Echo, 30 min | 10 (about 20 an hour), against 1474 spans rejected |
+| Children talking over a video game, 10 min / 86 min | 1 / 10 |
+| Overnight, 9 h | 3 |
+| Real follow-ups without the wake word, no music | 4 of 6 |
+| Real follow-ups with music playing | 0 of 2 |
+| The same speaker talking to someone else in the room | 3 of 4 |
+
+- **Against TV it filters well:** an 8-second follow-up window would catch TV speech about 4 % of the time. TECHO5's own follow-up window takes any speech.
+- **For real follow-ups it is weak:** it dropped a third of them, every one with music playing, and it let most side talk from the same speaker through. It does not tell a follow-up from a remark to someone else.
+- **It makes the wake word slightly stricter.** On 15 recorded "Alexa"s (a Show 5's microphones, replayed through Amazon's processing), conversation mode on rejected one (normal voice, loud game) that the same decoder accepted with it off; every other decision was the same. Off let no more TV through (30 + 28 min of TV, an hour of quiet: no accepts either way, the same rejected candidates).
+- **Outside Fire OS it accepts nothing.** The same library and mode on a TECHO5 Linux Show's audio (Amazon's processing through FrankenASP) accepted nothing in 2 hours, including follow-ups the Fire OS Show accepted. Probably the listening-mode commands Fire OS sends the front end are missing.
+- Replaying the Fire OS Show's own stream offline gave more accepts than it logged live (52 against 10 in the TV half hour). Cause not found.
+
+**Take-away:** leave it off (the default) for everyday use. It costs about 4 % of a core and, in conversation mode, one wake in 15 here. Switch it on only to collect data.

@@ -44,7 +44,7 @@ Without cgo, or on other platforms, the patched TECHO5 builds and behaves as ups
 
 ## Measurements (December 2026)
 
-- **CPU, quiet room, sampled over 10 s:** the whole Show used about 1.5 of 4 cores at 1.3 GHz. `audioserver` (Amazon's processing) took 46 % of a core. TECHO5's daemon took 41 % of a core, including Pryon, the aligner and turn taking in conversation mode (that mode costs about 4 percentage points). The rest was Android. For comparison, a TECHO5 Linux Show 5 2nd gen used about 0.34 of a core, mostly at 600 MHz.
+- **CPU, quiet room, sampled over 10 s:** the whole Show used about 1.5 of 4 cores at 1.3 GHz. `audioserver` (Amazon's processing) took 46 % of a core. TECHO5's daemon took 41 % of a core, including Pryon, the aligner and turn taking in conversation mode (that mode costs about 4 percentage points). The rest was Android. For comparison, a TECHO5 Linux Show 5 2nd gen used about 0.34 of a core, mostly at 600 MHz. Doing the same job as technolexa (Amazon's processing through FrankenASP and Amazon's engine on the device), a TECHO5 Linux Show 5 2nd gen used about 0.8–0.9 of a core against technolexa's 1.25, with ~160 MB more memory free, sampled together for 3 minutes ([comparison.md](comparison.md)).
 - **Power management:** MT8163, governor `interactive` (600 MHz–1.3 GHz), MediaTek core hot-plug (at least 2 cores), and only the screen-on idle state is ever entered. No efficiency mode is going unused. The governor is right to stay at 1.3 GHz for this load.
 - **Load average means nothing** on these kernels: 5–8 MediaTek driver threads sit in D state. Use CPU time.
 - **Output latency:** TECHO5 measured Fire OS's echo reference delay at about 930 ms. That's why its own echo canceller and wake tone have to be off ([install.md](install.md) step 6).
@@ -53,3 +53,7 @@ Without cgo, or on other platforms, the patched TECHO5 builds and behaves as ups
 ## Upstream path (ideas, nothing proposed yet)
 
 TECHO5 already accepted this pattern for microphone processing: **External ASP**, an opt-in interface, with FrankenASP as an independent helper that runs Amazon's library from the owner's firmware. The same could work for wake words: an opt-in "external wake engine" interface upstream, with no Amazon code, plus a separate helper that loads the owner's `libpryon.so`. The aligner (MIT) could go upstream as is.
+
+Checked in December 2026: TECHO5 Linux has no such hook yet. External ASP returns audio only, and the add-on API's `voice.events` is status only. TECHO5 Linux is also built without cgo, so a Pryon backend there has to run the engine as a helper process ([comparison.md](comparison.md)). One "external wake engine" interface would serve both: technolexa could drop patches 0001 and 0004, and TECHO5 Linux could use Amazon's wake word unpatched.
+
+For echo-dot-assist: a way to name extra inbound ports for the kiosk app (TECHO5's 8181 and 8928) would let TECHO5's house announcements and calls reach a technolexa Echo, and Music Assistant reach its player without a tailnet workaround ([gotchas.md](gotchas.md)).

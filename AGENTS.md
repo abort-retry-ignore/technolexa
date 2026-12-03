@@ -7,6 +7,7 @@ You are helping someone run TECHO5 on an Echo's own Fire OS with Amazon's microp
 1. [docs/architecture.md](docs/architecture.md): what each layer owns and why.
 2. [docs/install.md](docs/install.md): the runbook, in order.
 3. [docs/gotchas.md](docs/gotchas.md): everything that went wrong once. Don't repeat it.
+4. [docs/comparison.md](docs/comparison.md) if the person is choosing between technolexa and TECHO5 Linux with Amazon's pieces.
 
 ## Hard rules
 

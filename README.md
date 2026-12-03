@@ -2,7 +2,7 @@
 
 The real [TECHO5](https://github.com/HuskerMinion/techo5) Panel running on an Echo's own Fire OS. It uses **Amazon's microphone processing and Amazon's wake word engine**, both from the device's own firmware. TECHO5 does everything else: screens, the Home Assistant voice satellite (ESPHome API), timers, alarms, announcements and Sendspin music.
 
-**Status (2026-12-02):** in daily use on one **Echo Show 5 (1st gen, `checkers`)**, Fire OS 6574.1 build 8149, under [echo-dot-assist](https://github.com/Gamer92000/echo-dot-assist) (hassmic). No other model has been tried; see [docs/other-echos.md](docs/other-echos.md).
+**Status (2026-12-03):** in daily use on one **Echo Show 5 (1st gen, `checkers`)**, Fire OS 6574.1 build 8149, under [echo-dot-assist](https://github.com/Gamer92000/echo-dot-assist) (hassmic). No other model has been tried. The Echo Show 5 2nd gen is the likely next one: echo-dot-assist supports it the same way ([docs/other-echos.md](docs/other-echos.md)).
 
 > Not affiliated with Amazon, TECHO5 or echo-dot-assist. Alexa and Echo are trademarks of Amazon. This repository contains **no Amazon code, firmware, models or calibration data**: the patched TECHO5 loads Amazon's libraries and models at run time from the device's own `/system`.
 
@@ -14,14 +14,17 @@ The real [TECHO5](https://github.com/HuskerMinion/techo5) Panel running on an Ec
 |---|---|---|
 | Stock Echo | Amazon's (`libasp`: beamforming, echo cancellation) | Amazon's (`libpryon`), then cloud verification |
 | TECHO5 on Linux | TECHO5's own | microWakeWord |
-| [FrankenASP](https://github.com/dmit2k/frankenasp-v3) on TECHO5 Linux | Amazon's, run from the owner's firmware | microWakeWord |
+| [FrankenASP](https://github.com/dmit2k/frankenasp-v3) on TECHO5 Linux | Amazon's, run from the owner's firmware | microWakeWord; Amazon's only with a TECHO5 patch or through Home Assistant ([comparison](docs/comparison.md)) |
 | echo-dot-assist (hassmic) on Fire OS | Amazon's | Amazon's, on the device |
 | **technolexa** | **Amazon's** (Fire OS's `VOICE_RECOGNITION` source) | **Amazon's**, on the device, inside TECHO5 |
 
-Evidence so far, all small samples:
-- **Wake word, same audio:** a TECHO5 Linux Show 5 was scored by both engines over 25.7 hours. Amazon's Alexa models caught 13–14 of 16 real "Alexa" wakes; microWakeWord caught 7 of 16 at threshold 0.99.
+Evidence so far, all small samples (one adult speaker, one room):
+- **Wake word, same recordings:** 24 spoken "Alexa"s were replayed through each chain at real time, including quiet speech, speech from about 4 m, facing away, and a loud video game. TECHO5 as shipped (its own processing + microWakeWord) caught 5. Amazon's processing + Amazon's engine caught 20, with no false wakes on TV or in a quiet hour. Amazon's engine on TECHO5's processing caught 19. The engine is the big lever ([docs/comparison.md](docs/comparison.md)).
+- **Same decisions off Fire OS:** Amazon's processing and engine, run outside Fire OS on an Echo Dot 2's raw microphones, decided like a Fire OS Dot 2 in the same place on 8 of 8 wakes.
 - **Microphone processing, music playing:** FrankenASP's Show 8 test moved microWakeWord from 22/60 to 54/60 wakes with Amazon's processing.
 - **The Dots:** our Echo Dots on hassmic have both Amazon pieces and almost never wake by mistake.
+
+Which to choose, technolexa or TECHO5 Linux with Amazon's pieces: [docs/comparison.md](docs/comparison.md).
 
 ## How it fits together
 
@@ -43,7 +46,8 @@ Details: [docs/architecture.md](docs/architecture.md).
 | `patches/techo5/` | 0001: Amazon's wake word engine (Pryon) as a TECHO5 wake backend. 0002: echo-dot-assist's word aligner, so the request starts where "Alexa" ends. 0003: Amazon's natural turn taking, **logged only** (research). 0004: the engine's decoder made again when it ends itself after a burst of detections |
 | `device/` | `hostwatch.sh`, its config example and the hassmic hook that starts it |
 | `tools/ntt_probe.c` | Research tool: Amazon's natural turn taking outside Alexa |
-| `docs/` | [install](docs/install.md), [architecture](docs/architecture.md), [gotchas](docs/gotchas.md), [updating](docs/updating.md), [rollback](docs/rollback.md), [turn taking](docs/turn-taking.md), [other Echos](docs/other-echos.md) |
+| `tools/pryon_stream.c` | Research tool: Amazon's wake word engine on a live stream (stdin in, one line per result out), with the decoder made again after a burst |
+| `docs/` | [install](docs/install.md), [architecture](docs/architecture.md), [gotchas](docs/gotchas.md), [updating](docs/updating.md), [rollback](docs/rollback.md), [turn taking](docs/turn-taking.md), [other Echos](docs/other-echos.md), [technolexa or TECHO5 Linux](docs/comparison.md) |
 
 ## Quick start
 
