@@ -27,11 +27,12 @@ The tests named `TestPryon*` (`internal/feature/detect/*_android_test.go`) load 
 |---|---|---|
 | `TestPryonDecoderRestart` (0004) | `TECHO5_PRYON_MANIFEST`, `TECHO5_PRYON_WAV`: "Alexa" every 2–3 s for a minute or more | The engine ends its decoder after a burst (30 accepts on the Show 5's set) and the backend makes it again: accepts go on to the end |
 | `TestPryonClientProperties` (0005) | `TECHO5_PRYON_MANIFEST` | The library takes "what plays" at a load, at each change, and again after a restart |
-| `TestPryonStopIsNoWake` (0007) | `TECHO5_PRYON_STOP_WAV` ("Alexa … stop." said `TECHO5_PRYON_STOP_TIMES` times) | One wake per "Alexa, stop": the set's `STOP` is logged and dropped |
+| `TestPryonStopIsNoWake` (0007, 0010) | `TECHO5_PRYON_STOP_WAV` ("Alexa … stop." said `TECHO5_PRYON_STOP_TIMES` times) | One wake per "Alexa, stop", and with music playing one stop each: the set's `STOP` is not a wake, it stops what sounds |
+| `TestPryonHelperStopReal` (0009, 0010; TECHO5 Linux, `go test` on the PC with `TECHO5_PRYON_ROOT` and `TECHO5_PRYON_HELPER` running `tools/pryon_stream` in the sandbox) | the same recording | The same through the helper |
 
 A synthetic voice works for the last one: Piper's `en_US-hfc_male-medium` and `en_US-lessac-high` saying "Alexa... stop." were enough for the engine to report `ALEXA` then `STOP`. Feed recordings at real time: the engine decodes on threads of its own and drops audio when fed faster (the tests pace themselves).
 
-Results from December 2026 (Show 5 firmware set under qemu): restart 39–40 accepts across the guard; properties taken; "Alexa, stop" twice, two wakes.
+Results from December 2026 (Show 5 firmware set under qemu): restart 39–40 accepts across the guard; properties taken; "Alexa, stop" twice, two wakes and (0010, music playing) two stops, in process and through the helper.
 
 ## 3. What a client property does: `tools/pryon_stream.c`
 

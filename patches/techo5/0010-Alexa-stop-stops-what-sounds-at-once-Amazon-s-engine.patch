@@ -1,0 +1,495 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: technolexa <build@localhost>
+Date: Fri, 4 Dec 2026 10:08:30 +1300
+Subject: [PATCH 10/10] "Alexa, stop" stops what sounds at once (Amazon's
+ engine)
+
+The en-US ALEXA model set spots STOP for a moment after its own word.
+It was kept from being a second wake and left to the turn, which over
+loud music waits for an end of speech that does not come, and
+speech-to-text hears the lyrics instead of "stop". A stock Echo acts on
+it at once, and now so does this: STOP within 2 s of the word's end,
+while something sounds (music, a reply, a ring, as the engine is told),
+cancels the turn the word opened and stops the ring, the announcement,
+the video or the music (voice.StopAfterWake); during a call, a talk or
+takes it goes the stop word's own way. A wake still waiting for its
+alignment opens no turn. With nothing sounding it stays a request
+("Alexa, stop the timer"). Both backends: Fire OS (libpryon in process)
+and Linux (the helper).
+
+Checked against the firmware's libpryon (Echo Show 5 2nd gen set,
+under qemu): "Alexa ... stop." twice, two wakes and two stops, on both.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ echod/internal/feature/detect/detect.go       | 10 ++
+ .../internal/feature/detect/pryon_android.go  | 16 ++-
+ .../feature/detect/pryon_helper_linux.go      | 12 ++-
+ .../feature/detect/pryon_helper_linux_test.go | 99 +++++++++++++++++++
+ .../feature/detect/pryon_props_android.go     |  3 +
+ .../feature/detect/pryon_stop_android_test.go | 14 ++-
+ .../feature/detect/pryon_stopafter.go         | 46 +++++++++
+ .../feature/detect/pryon_stopafter_test.go    | 49 +++++++++
+ echod/internal/feature/voice/stopafterwake.go | 36 +++++++
+ .../feature/voice/stopafterwake_test.go       | 21 ++++
+ 10 files changed, 299 insertions(+), 7 deletions(-)
+ create mode 100644 echod/internal/feature/detect/pryon_stopafter.go
+ create mode 100644 echod/internal/feature/detect/pryon_stopafter_test.go
+ create mode 100644 echod/internal/feature/voice/stopafterwake.go
+ create mode 100644 echod/internal/feature/voice/stopafterwake_test.go
+
+diff --git a/echod/internal/feature/detect/detect.go b/echod/internal/feature/detect/detect.go
+index 3c35aa57..0f4d9dad 100644
+--- a/echod/internal/feature/detect/detect.go
++++ b/echod/internal/feature/detect/detect.go
+@@ -305,6 +305,16 @@ func newDetect() *Detect {
+ 		}
+ 	}
+ 
++	// "<Amazon's wake word>, stop" over something sounding (pryon_stopafter.go): the stop word's own way during a call,
++	// a talk through a camera or takes being recorded; otherwise the turn the word opened ends and what sounds stops.
++	pryonStop = func() {
++		if phone.Get().Busy() || talkback.Get().Busy() || takes.Get().Holding() {
++			e.OnDetect(StopSlot)
++			return
++		}
++		voice.Get().StopAfterWake()
++	}
++
+ 	// A wake the device was not sure of, asked about when confirming is on: only the first wake word,
+ 	// whose pipeline is the one a run with no phrase reaches (voice's openWatch), never the stop word,
+ 	// and never while the microphones are somebody else's.
+diff --git a/echod/internal/feature/detect/pryon_android.go b/echod/internal/feature/detect/pryon_android.go
+index 3ce16792..ab66eee9 100644
+--- a/echod/internal/feature/detect/pryon_android.go
++++ b/echod/internal/feature/detect/pryon_android.go
+@@ -210,6 +210,7 @@ type pryonDecoder struct {
+ 	align    *wakealign.Model // nil: none for this word
+ 	keyword  string           // the word's own keyword in its model set ("ALEXA"); others it reports are no wake
+ 	pending  *pryonWord       // an accept waiting for its alignment
++	ownEnd   uint64           // where the word's own last accept ended, on the decoder's clock (pryon_stopafter.go)
+ 
+ 	// A decoder that ended itself (restart): dead while none could be made since, nothing pushed to it then.
+ 	dead          bool
+@@ -380,14 +381,23 @@ func (b *pryonBackend) feed(frame []int16) (map[string]float64, bool) {
+ 		lag := float64(d.at-uint64(e.end)) / 16
+ 		if kw := C.GoString(&e.keyword[0]); !pryonOwnKeyword(d.keyword, kw) {
+ 			// The ALEXA set also spots STOP for a moment after the word ("Alexa, stop"): that is the request, not
+-			// a second wake. echo-dot-assist hands it to its stop action; here the turn the word opened hears it.
++			// a second wake. Over something sounding it stops that at once (pryon_stopafter.go), and a wake still
++			// waiting for its alignment opens no turn; otherwise the turn the word opened hears it.
+ 			if int(e._type) == pryonAccept {
+-				slog.Info("Amazon's engine: another keyword of the set, not a wake", "id", id, "keyword", kw)
++				if pryonIsStopAfter(kw, uint64(e.begin), d.ownEnd) {
++					if pryonStopNow(id, b.props.sounding()) && d.pending != nil {
++						d.pending = nil
++						slog.Info("Amazon's engine: \"stop\" before the wake was reported: no turn", "id", id)
++					}
++				} else {
++					slog.Info("Amazon's engine: another keyword of the set, not a wake", "id", id, "keyword", kw)
++				}
+ 			}
+ 			continue
+ 		}
+ 		switch int(e._type) {
+ 		case pryonAccept:
++			d.ownEnd = uint64(e.end)
+ 			slog.Info("Amazon's engine: accept", "id", id, "word_ms", float64(uint64(e.end)-uint64(e.begin))/16, "reported_after_ms", lag)
+ 			if d.pending == nil {
+ 				d.pending = &pryonWord{end: d.base + uint64(e.end)}
+@@ -431,7 +441,7 @@ func (b *pryonBackend) restart(id string, d *pryonDecoder, rc int) {
+ 	b.serial++
+ 	decID := fmt.Sprintf("techo5-dec-%d", b.serial)
+ 	d.dec = C.CString(decID)
+-	d.at, d.base = 0, b.total
++	d.at, d.base, d.ownEnd = 0, b.total, 0
+ 	d.dead = C.pryon_decoder_new(d.set, d.dec) != 0
+ 	if !d.dead {
+ 		b.byDec[decID] = id
+diff --git a/echod/internal/feature/detect/pryon_helper_linux.go b/echod/internal/feature/detect/pryon_helper_linux.go
+index ca6f5080..c96befa5 100644
+--- a/echod/internal/feature/detect/pryon_helper_linux.go
++++ b/echod/internal/feature/detect/pryon_helper_linux.go
+@@ -66,6 +66,9 @@ var pryonHelperCmd = func(manifest string) *exec.Cmd {
+ // pryonProps is what the Echo plays, as the engine's client properties name it.
+ type pryonProps struct{ music, speech, alarm bool }
+ 
++// sounding is whether anything the room hears plays: music, a reply, a ring.
++func (p pryonProps) sounding() bool { return p.music || p.speech || p.alarm }
++
+ // pryonPropsNow is what plays now. A var, for tests, which have no player.
+ var pryonPropsNow = func() pryonProps {
+ 	p := media.Get()
+@@ -99,6 +102,7 @@ type pryonHelper struct {
+ 	ctl                   *os.File
+ 	frames                chan []int16
+ 	base                  uint64 // the backend's count when the helper started: its sample 0
++	ownEnd                uint64 // where the word's own last accept ended, on the helper's count (pryon_stopafter.go)
+ 	dropped               atomic.Uint64
+ 	ended                 atomic.Bool
+ 	started               time.Time
+@@ -165,6 +169,7 @@ func (b *pryonBackend) start(h *pryonHelper) error {
+ 	}
+ 	r.Close()
+ 	h.cmd, h.ctl, h.frames, h.base, h.started = cmd, w, make(chan []int16, pryonHelperQueue), b.total, time.Now()
++	h.ownEnd = 0
+ 	h.ended.Store(false)
+ 	h.dropped.Store(0)
+ 	h.tell(b.props)
+@@ -299,7 +304,11 @@ func (b *pryonBackend) feed(frame []int16) (map[string]float64, bool) {
+ 		for _, e := range evs {
+ 			if !pryonOwnKeyword(h.keyword, e.kw) {
+ 				if e.kind == pryonAccept {
+-					slog.Info("Amazon's engine: another keyword of the set, not a wake", "id", id, "keyword", e.kw)
++					if pryonIsStopAfter(e.kw, e.begin, h.ownEnd) {
++						pryonStopNow(id, b.props.sounding()) // "Alexa, stop" over something sounding
++					} else {
++						slog.Info("Amazon's engine: another keyword of the set, not a wake", "id", id, "keyword", e.kw)
++					}
+ 				}
+ 				continue
+ 			}
+@@ -307,6 +316,7 @@ func (b *pryonBackend) feed(frame []int16) (map[string]float64, bool) {
+ 			lag := float64(int64(b.total)-int64(end)) / 16
+ 			switch e.kind {
+ 			case pryonAccept:
++				h.ownEnd = e.end
+ 				slog.Info("Amazon's engine: accept", "id", id, "word_ms", float64(e.end-e.begin)/16, "reported_after_ms", lag)
+ 				at := int64(end) - pryonFallback
+ 				ago := time.Duration(int64(b.total)-at) * time.Second / pryonRate
+diff --git a/echod/internal/feature/detect/pryon_helper_linux_test.go b/echod/internal/feature/detect/pryon_helper_linux_test.go
+index 0eefca57..1f4063e0 100644
+--- a/echod/internal/feature/detect/pryon_helper_linux_test.go
++++ b/echod/internal/feature/detect/pryon_helper_linux_test.go
+@@ -123,3 +123,102 @@ func TestPryonHelperReal(t *testing.T) {
+ 		t.Fatalf("%d wakes, want 1", wakes)
+ 	}
+ }
++
++// TestPryonHelperStopAfterWake: "Alexa, stop" (the word, then the set's STOP a quarter second after it) wakes once,
++// and the STOP is handed on only while something sounds; a STOP long after the word is neither.
++func TestPryonHelperStopAfterWake(t *testing.T) {
++	script := `cat > /dev/null & cat <&3 > /dev/null & echo READY; sleep 0.3
++echo "KW ALEXA 2 300 8000"; echo "KW STOP 2 12000 18000"; echo "KW STOP 2 90000 96000"; sleep 30`
++	was, wasNow, wasStop := pryonHelperCmd, pryonPropsNow, pryonStop
++	defer func() { pryonHelperCmd, pryonPropsNow, pryonStop = was, wasNow, wasStop }()
++	pryonHelperCmd = func(string) *exec.Cmd {
++		cmd := exec.Command("/bin/sh", "-c", script)
++		cmd.Env = []string{"PATH=/usr/bin:/bin"}
++		return cmd
++	}
++	stops := make(chan struct{}, 4)
++	pryonStop = func() { stops <- struct{}{} }
++	for _, c := range []struct {
++		name  string
++		props pryonProps
++		want  int
++	}{{"over music", pryonProps{music: true}, 1}, {"over a ring", pryonProps{alarm: true}, 1}, {"nothing sounding", pryonProps{}, 0}} {
++		t.Run(c.name, func(t *testing.T) {
++			pryonPropsNow = func() pryonProps { return c.props }
++			be, _ := newPryonBackend()
++			b := be.(*pryonBackend)
++			defer b.close()
++			if err := b.load(wake.Model{ID: "amazon_alexa", Phrase: "Alexa (Amazon)", Path: "/r/system/local/models/keyword/en-US/ALEXA/pryon.manifest"}); err != nil {
++				t.Fatal(err)
++			}
++			frame, wakes := make([]int16, 320), 0
++			for end := time.Now().Add(time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
++				if s, _ := b.feed(frame); s["amazon_alexa"] == 1 {
++					wakes++
++				}
++			}
++			time.Sleep(100 * time.Millisecond)
++			if got := len(stops); wakes != 1 || got != c.want {
++				t.Fatalf("%d wakes and %d stops, want 1 and %d", wakes, got, c.want)
++			}
++			for len(stops) > 0 {
++				<-stops
++			}
++		})
++	}
++}
++
++// TestPryonHelperStopReal: the real helper and libpryon on "Alexa ... stop." said TECHO5_PRYON_STOP_TIMES times
++// (TECHO5_PRYON_STOP_WAV), with music playing: one wake and one stop each. Runs only where given, as
++// TestPryonHelperReal.
++func TestPryonHelperStopReal(t *testing.T) {
++	wav := os.Getenv("TECHO5_PRYON_STOP_WAV")
++	if wav == "" || os.Getenv("TECHO5_PRYON_ROOT") == "" {
++		t.Skip("TECHO5_PRYON_ROOT and TECHO5_PRYON_STOP_WAV not given")
++	}
++	times := 1
++	if s := os.Getenv("TECHO5_PRYON_STOP_TIMES"); s != "" {
++		times = int(s[0] - '0')
++	}
++	raw, err := os.ReadFile(wav)
++	if err != nil || len(raw) < 44 {
++		t.Fatal("no recording", err)
++	}
++	pcm := raw[44:]
++	samples := make([]int16, len(pcm)/2)
++	for i := range samples {
++		samples[i] = int16(uint16(pcm[2*i]) | uint16(pcm[2*i+1])<<8)
++	}
++	was, wasStop := pryonPropsNow, pryonStop
++	defer func() { pryonPropsNow, pryonStop = was, wasStop }()
++	pryonPropsNow = func() pryonProps { return pryonProps{music: true} }
++	stops := make(chan struct{}, 16)
++	pryonStop = func() { stops <- struct{}{} }
++	be, _ := newPryonBackend()
++	b := be.(*pryonBackend)
++	defer b.close()
++	manifest := filepath.Join(wake.PryonRoot(), "system/local/models/keyword/en-US/ALEXA/pryon.manifest")
++	if err := b.load(wake.Model{ID: "amazon_alexa", Phrase: "Alexa (Amazon)", Path: manifest}); err != nil {
++		t.Fatal(err)
++	}
++	time.Sleep(3 * time.Second)
++	wakes := 0
++	start := time.Now()
++	for at := 0; at+320 <= len(samples)+2*pryonRate; at += 320 {
++		if d := time.Until(start.Add(time.Duration(at) * time.Second / pryonRate)); d > 0 {
++			time.Sleep(d)
++		}
++		in := make([]int16, 320)
++		if at+320 <= len(samples) {
++			in = samples[at : at+320]
++		}
++		if s, _ := b.feed(in); s["amazon_alexa"] == 1 {
++			wakes++
++		}
++	}
++	time.Sleep(100 * time.Millisecond)
++	t.Logf("%d wakes and %d stops for %d \"Alexa, stop\"", wakes, len(stops), times)
++	if wakes != times || len(stops) != times {
++		t.Fatalf("%d wakes and %d stops, want %d each", wakes, len(stops), times)
++	}
++}
+diff --git a/echod/internal/feature/detect/pryon_props_android.go b/echod/internal/feature/detect/pryon_props_android.go
+index 95fd282f..884c0c31 100644
+--- a/echod/internal/feature/detect/pryon_props_android.go
++++ b/echod/internal/feature/detect/pryon_props_android.go
+@@ -56,6 +56,9 @@ type pryonProps struct {
+ 	alarm  bool // AlarmState: an alarm or a timer ringing
+ }
+ 
++// sounding is whether anything the room hears plays: music, a reply, a ring.
++func (p pryonProps) sounding() bool { return p.music || p.speech || p.alarm }
++
+ // pryonPropsEvery is how often what plays is asked: a quarter of a second of audio.
+ const pryonPropsEvery = pryonRate / 4
+ 
+diff --git a/echod/internal/feature/detect/pryon_stop_android_test.go b/echod/internal/feature/detect/pryon_stop_android_test.go
+index f85062fa..9084acd8 100644
+--- a/echod/internal/feature/detect/pryon_stop_android_test.go
++++ b/echod/internal/feature/detect/pryon_stop_android_test.go
+@@ -13,7 +13,7 @@ import (
+ 
+ // TestPryonStopIsNoWake: the firmware's en-US ALEXA set reports STOP as an accept for a moment after its word, so
+ // "Alexa, stop" came to the backend as two accepts and the second was taken for another wake. Only the word's own
+-// keyword wakes now. It needs an Echo's firmware and a recording of "Alexa, stop" said once or more, so it runs
++// keyword wakes now, and with music playing each STOP stops it (pryon_stopafter.go). It needs an Echo's firmware and a recording of "Alexa, stop" said once or more, so it runs
+ // only where they are given:
+ //
+ //	TECHO5_PRYON_MANIFEST=/system/local/models/keyword/en-US/ALEXA/pryon.manifest
+@@ -46,7 +46,11 @@ func TestPryonStopIsNoWake(t *testing.T) {
+ 		samples[i] = int16(binary.LittleEndian.Uint16(pcm[2*i:]))
+ 	}
+ 	AlignDir = t.TempDir() // no aligner: each accept is reported at once
+-	pryonPropsNow = func() pryonProps { return pryonProps{} }
++	pryonPropsNow = func() pryonProps { return pryonProps{music: true} }
++	stops := make(chan struct{}, 16)
++	wasStop := pryonStop
++	defer func() { pryonStop = wasStop }()
++	pryonStop = func() { stops <- struct{}{} }
+ 
+ 	be, err := newPryonBackend()
+ 	if err != nil {
+@@ -72,7 +76,11 @@ func TestPryonStopIsNoWake(t *testing.T) {
+ 			wakes++
+ 		}
+ 	}
+-	t.Logf("%d wakes for %d \"Alexa, stop\"", wakes, times)
++	time.Sleep(100 * time.Millisecond)
++	t.Logf("%d wakes and %d stops for %d \"Alexa, stop\"", wakes, len(stops), times)
++	if len(stops) != times {
++		t.Errorf("%d stops over music, want %d", len(stops), times)
++	}
+ 	if wakes != times {
+ 		t.Errorf("%d wakes, want %d: STOP taken for the wake word?", wakes, times)
+ 	}
+diff --git a/echod/internal/feature/detect/pryon_stopafter.go b/echod/internal/feature/detect/pryon_stopafter.go
+new file mode 100644
+index 00000000..ce14ff98
+--- /dev/null
++++ b/echod/internal/feature/detect/pryon_stopafter.go
+@@ -0,0 +1,46 @@
++package detect
++
++import (
++	"log/slog"
++	"strings"
++
++	"github.com/HuskerMinion/techo5/echod/internal/lib/safe"
++)
++
++// "<Amazon's wake word>, stop". The en-US ALEXA model set spots STOP for a moment after its own word. pryonOwnKeyword
++// keeps that from being a second wake; here it is also what it is on a stock Echo: the stop word said after the wake
++// word, acted on as soon as the engine hears it. Left to the turn, it waits for the end of speech and Home
++// Assistant, and over loud music neither comes right: on an Echo Show 5 over its own music the turn ran 7 s without
++// an end, speech-to-text heard the lyrics, and the agent asked what was wanted.
++//
++// Only while something sounds (music, a reply, a ring: what the engine is told plays) is it handed on, to
++// pryonStop: the turn the word opened ends, and what sounds stops (voice.StopAfterWake, or the stop word's own way
++// during a call). With nothing sounding it stays in the turn, since "Alexa, stop the timer" is a request.
++
++// pryonStopWithin is how soon after the word's end STOP has to start to be the word's "stop", in samples: 2 s. It may
++// start a little before, as Amazon's ends and begins overlap.
++const pryonStopWithin = 2 * 16000
++
++// pryonStop is what STOP after the wake word does; installed by New. Nil until then.
++var pryonStop func()
++
++// pryonIsStopAfter is whether a result of keyword kw beginning at begin is STOP said just after the decoder's own
++// word, which ended at ownEnd (0: none yet), both on the decoder's own count.
++func pryonIsStopAfter(kw string, begin, ownEnd uint64) bool {
++	if !strings.EqualFold(kw, "STOP") || ownEnd == 0 {
++		return false
++	}
++	d := int64(begin) - int64(ownEnd)
++	return d > -pryonStopWithin/4 && d <= pryonStopWithin
++}
++
++// pryonStopNow hands "stop" on, off the audio path, when something sounds, and says whether it did.
++func pryonStopNow(id string, sounding bool) bool {
++	if !sounding || pryonStop == nil {
++		slog.Info("Amazon's engine: \"stop\" after the wake word, nothing sounding: left to the turn", "id", id)
++		return false
++	}
++	slog.Info("Amazon's engine: \"stop\" after the wake word: stopping what sounds", "id", id)
++	safe.Go("Amazon's stop", pryonStop)
++	return true
++}
+diff --git a/echod/internal/feature/detect/pryon_stopafter_test.go b/echod/internal/feature/detect/pryon_stopafter_test.go
+new file mode 100644
+index 00000000..8cffdfc8
+--- /dev/null
++++ b/echod/internal/feature/detect/pryon_stopafter_test.go
+@@ -0,0 +1,49 @@
++package detect
++
++import (
++	"testing"
++	"time"
++)
++
++func TestPryonIsStopAfter(t *testing.T) {
++	for _, c := range []struct {
++		kw            string
++		begin, ownEnd uint64
++		want          bool
++	}{
++		{"STOP", 20000, 16000, true},   // a quarter second after the word
++		{"stop", 15000, 16000, true},   // overlapping Amazon's end a little
++		{"STOP", 48000, 16000, true},   // 2 s after
++		{"STOP", 48001, 16000, false},  // later than that: not the word's
++		{"STOP", 4000, 16000, false},   // well before the word ended
++		{"STOP", 20000, 0, false},      // no word of its own yet
++		{"ALEXA", 20000, 16000, false}, // not STOP
++	} {
++		if got := pryonIsStopAfter(c.kw, c.begin, c.ownEnd); got != c.want {
++			t.Errorf("pryonIsStopAfter(%q, %d, %d) = %v, want %v", c.kw, c.begin, c.ownEnd, got, c.want)
++		}
++	}
++}
++
++func TestPryonStopNowOnlyOverSound(t *testing.T) {
++	was := pryonStop
++	defer func() { pryonStop = was }()
++	called := make(chan struct{}, 2)
++	pryonStop = func() { called <- struct{}{} }
++	if pryonStopNow("amazon_alexa", false) {
++		t.Fatal("handed on with nothing sounding")
++	}
++	if !pryonStopNow("amazon_alexa", true) {
++		t.Fatal("not handed on over sound")
++	}
++	select {
++	case <-called:
++	case <-time.After(time.Second):
++		t.Fatal("pryonStop not called")
++	}
++	select {
++	case <-called:
++		t.Fatal("pryonStop called twice")
++	case <-time.After(50 * time.Millisecond):
++	}
++}
+diff --git a/echod/internal/feature/voice/stopafterwake.go b/echod/internal/feature/voice/stopafterwake.go
+new file mode 100644
+index 00000000..37937f49
+--- /dev/null
++++ b/echod/internal/feature/voice/stopafterwake.go
+@@ -0,0 +1,36 @@
++package voice
++
++import (
++	"log/slog"
++
++	"github.com/HuskerMinion/techo5/echod/internal/feature/ring"
++	"github.com/HuskerMinion/techo5/echod/internal/hardware/speaker"
++)
++
++// StopAfterWake is "<wake word>, stop" known for what it is: Amazon's engine spots its set's STOP right after its
++// word (detect's pryon_stopafter.go). Interrupt hears the same from the stop word only while the turn still listens,
++// but here the turn may have ended its listening on the word itself, and Stop would cancel that turn and leave the
++// music playing. So the turn the wake word opened is canceled, whatever its phase, and what sounds is stopped as
++// Stop would: a ring first, an announcement, a video, the music. Reports whether anything sounded.
++func (v *Voice) StopAfterWake() bool {
++	v.Cancel()
++	what := ""
++	switch {
++	case ring.IsSounding() && ring.End():
++		what = "the ring"
++	case speaker.Sound().Busy():
++		speaker.Sound().Silence()
++		what = "the announcement"
++	case videoRunning():
++		stopVideo()
++		what = "the video"
++	case musicPlaying():
++		pauseMusic()
++		what = "the music"
++	default:
++		slog.Info("stop after the wake word: nothing sounding, the turn canceled")
++		return false
++	}
++	slog.Info("stop after the wake word: stopped", "what", what)
++	return true
++}
+diff --git a/echod/internal/feature/voice/stopafterwake_test.go b/echod/internal/feature/voice/stopafterwake_test.go
+new file mode 100644
+index 00000000..71c0a8cc
+--- /dev/null
++++ b/echod/internal/feature/voice/stopafterwake_test.go
+@@ -0,0 +1,21 @@
++package voice
++
++import "testing"
++
++// "Alexa, stop" over music pauses it, over an alarm ends the ring and leaves the music, and with nothing
++// sounding does nothing but end the turn.
++func TestStopAfterWake(t *testing.T) {
++	v, _, paused := stopRoom(t, true)
++	if !v.StopAfterWake() || *paused != 1 {
++		t.Fatalf("over music: paused %d times, want 1", *paused)
++	}
++	v, _, paused = stopRoom(t, true)
++	sound(t)
++	if !v.StopAfterWake() || *paused != 0 || ringing.Load() {
++		t.Fatalf("over a ring: paused %d times, ringing %v; want the ring ended and the music left", *paused, ringing.Load())
++	}
++	v, _, paused = stopRoom(t, false)
++	if v.StopAfterWake() || *paused != 0 {
++		t.Fatal("with nothing sounding something was stopped")
++	}
++}
