@@ -2,13 +2,17 @@
  * pryon_stream: the Echo's own wake word engine (libpryon.so + a model set from the owner's firmware) on a live
  * stream: 16 kHz mono s16le on stdin, one line per result on stdout (2026-12-03). Research tool for technolexa.
  *
- *   pryon_stream [-m manifest] [-M ntt-mode]
+ *   pryon_stream [-m manifest] [-M ntt-mode] [-p name=value]...
  *
  *   KW <keyword> <type> <begin> <end>   a result: type 2 accept, 0 a candidate the classifier rejected (TECHO5
  *                                       Panel's "near miss"); begin/end in samples from the stream's start
  *   RESTART <n> <ok|failed>             the engine ended its decoder (its guard against a burst of detections) and
  *                                       it was made again (at most once a second while that fails)
  *   READY / END <samples>               the decoder is ready; stdin ended
+ *
+ * -v writes all of the library's log to stderr (a near miss's line names the accept threshold in use).
+ * -p sets a client property on every decoder made (as stock and echo-dot-assist do; repeatable, up to 8): the model's
+ * accept threshold drops while one it names equals 1 (en-US ALEXA: AudioPlayerState, audio_playback, AlarmState).
  *
  * Run where the firmware's /system is: on an Echo, or in a bionic sandbox (bubblewrap + qemu-arm on a PC).
  * Keep the samples' low bits: after Amazon's front end they carry its
@@ -38,11 +42,21 @@ static int (*DecNew)(const char *, const char *, const char *, Fmt, const char *
 static int (*SetNtt)(const char *, int);
 static int (*Push)(const char *, uint64_t, const int16_t *, uint32_t);
 static int (*DecDel)(const char *);
+typedef struct { const char *name; uint32_t pad; int64_t value; } Prop;      /* value at +8 (echo-dot-assist) */
+typedef struct { uint32_t one; const Prop *property; } PropEvent;            /* one must be 1 */
+static int (*PushProps)(const char *, const PropEvent *, uint32_t);
+static Prop props[8]; static unsigned nprops;
+static void push_props(const char *dec) {
+    PropEvent ev[8];
+    for (unsigned i = 0; i < nprops; i++) { ev[i].one = 1; ev[i].property = &props[i]; }
+    if (nprops && PushProps(dec, ev, nprops)) fprintf(stderr, "client properties refused\n");
+}
 
 static uint64_t base; /* the stream's sample at which the current decoder started */
+static int verbose;   /* -v: every line of the library's log to stderr */
 
 static void on_log(int level, const char *tag, const char *msg) {
-    if (level <= 2) fprintf(stderr, "pryon %s: %s\n", tag ? tag : "", msg ? msg : "");
+    if (level <= 2 || verbose) fprintf(stderr, "pryon %s: %s\n", tag ? tag : "", msg ? msg : "");
 }
 static void on_enum(const char *dec, EnumRes *r) {
     (void)dec;
@@ -64,10 +78,15 @@ static long long now_ms(void) {
 int main(int argc, char **argv) {
     const char *manifest = "/system/local/models/keyword/en-US/ALEXA/pryon.manifest", *ms = "stream-ms";
     char dec[32]; int mode = 0, opt, serial = 0, dead = 0, restarts = 0; long long next = 0;
-    while ((opt = getopt(argc, argv, "m:M:")) != -1) {
+    while ((opt = getopt(argc, argv, "m:M:p:v")) != -1) {
         if (opt == 'm') manifest = optarg;
         else if (opt == 'M') mode = atoi(optarg);
-        else { fprintf(stderr, "usage: %s [-m manifest] [-M ntt-mode] < s16le-16k-mono\n", argv[0]); return 1; }
+        else if (opt == 'v') verbose = 1;
+        else if (opt == 'p' && nprops < 8 && strchr(optarg, '=')) {
+            char *eq = strchr(optarg, '='); *eq = 0;
+            props[nprops].name = optarg; props[nprops++].value = strtoll(eq + 1, NULL, 10);
+        }
+        else { fprintf(stderr, "usage: %s [-m manifest] [-M ntt-mode] [-p name=value]... < s16le-16k-mono\n", argv[0]); return 1; }
     }
     void *h = dlopen("/system/lib/libpryon.so", RTLD_NOW);
     if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 2; }
@@ -75,12 +94,14 @@ int main(int argc, char **argv) {
     MsNew = sym(h, "PryonModelSet_New"); FmtDefault = sym(h, "PryonDecoder_NewPryonMultichannelAudioFormat_Default");
     DecNew = sym(h, "PryonDecoder_NewSpotterAudioDecoder"); SetNtt = sym(h, "PryonDecoder_SetNttConfiguration");
     Push = sym(h, "PryonDecoder_PushAudioEventSamples"); DecDel = sym(h, "PryonDecoder_Delete");
+    PushProps = sym(h, "PryonDecoder_PushClientEvents");
     SetLog(on_log); SetEnum(on_enum);
     if (MsNew(ms, manifest, "")) { fprintf(stderr, "model set refused: %s\n", manifest); return 3; }
     Fmt fmt; FmtDefault(&fmt);
     snprintf(dec, sizeof dec, "stream-dec-%d", ++serial);
     if (DecNew(dec, ms, "pryon", fmt, "{}")) { fprintf(stderr, "decoder refused\n"); return 3; }
     if (mode) SetNtt(dec, mode);
+    push_props(dec);
     printf("READY\n"); fflush(stdout);
 
     int16_t buf[160]; uint64_t total = 0, at = 0;
@@ -105,6 +126,7 @@ int main(int argc, char **argv) {
         base = total; at = 0;
         dead = DecNew(dec, ms, "pryon", fmt, "{}") != 0;
         if (!dead && mode) SetNtt(dec, mode);
+        if (!dead) push_props(dec);
         printf("RESTART %d %s\n", ++restarts, dead ? "failed" : "ok"); fflush(stdout);
     }
     printf("END %llu\n", (unsigned long long)total); fflush(stdout);

@@ -1,0 +1,295 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: technolexa <27756781+abort-retry-ignore@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 15:06:46 +1300
+Subject: [PATCH 5/5] Amazon's engine: told what the Echo plays, as stock and
+ echo-dot-assist tell it
+
+The firmware's model sets lower their accept threshold while a client
+property equals 1. en-US ALEXA on the Echo Show 5 (alexa_spotter.cfg.json):
+0.92 in a quiet room, 0.84 while AudioPlayerState or audio_playback is 1,
+0.65 while AlarmState is 1. Stock's wake word service and echo-dot-assist
+(hassmic, wake_pryon.c) push them; the backend pushed none, so a wake over
+the Echo's own music, and "Alexa, stop" over a ringing alarm, were judged
+as in a quiet room. TECHO5's own playing allowance never reaches Pryon: it
+reports decisions, and on Fire OS TECHO5's canceller, which gates the
+allowance, is off.
+
+What the room hears (media.Audible, media.Speaking, ring.IsSounding; none
+of the first two while muted) is asked every quarter second of audio,
+outside the backend's lock, and a decoder is told when it changes and
+whenever it is made: at a load, and after a restart.
+
+Checked with the firmware's libpryon under qemu: the same quiet "Alexa"
+accepted against 0.92, 0.84 with AudioPlayerState=1, 0.65 with
+AlarmState=1 (the library's own KWS log line), about 0.1 s sooner with
+the lower bars; TestPryonClientProperties (each change taken, again after
+a restart); TestPryonDecoderRestart unchanged (40 of 40 across the guard).
+---
+ .../internal/feature/detect/pryon_android.go  |  13 ++
+ .../feature/detect/pryon_props_android.go     | 114 ++++++++++++++++++
+ .../detect/pryon_props_android_test.go        |  66 ++++++++++
+ .../detect/pryon_restart_android_test.go      |   3 +-
+ 4 files changed, 195 insertions(+), 1 deletion(-)
+ create mode 100644 echod/internal/feature/detect/pryon_props_android.go
+ create mode 100644 echod/internal/feature/detect/pryon_props_android_test.go
+
+diff --git a/echod/internal/feature/detect/pryon_android.go b/echod/internal/feature/detect/pryon_android.go
+index db95029..73dfcb5 100644
+--- a/echod/internal/feature/detect/pryon_android.go
++++ b/echod/internal/feature/detect/pryon_android.go
+@@ -212,6 +212,9 @@ type pryonDecoder struct {
+ 	dead          bool
+ 	retry, said   time.Time // the next try; when a restart was last said
+ 	unsaid, ended int       // restarts not said since; in all
++
++	props     pryonProps // what plays, as this decoder was last told (pryon_props_android.go)
++	propsSent bool       // told at all since it was made
+ }
+ 
+ // pryonWord is an accepted word on its way to being reported.
+@@ -237,6 +240,9 @@ type pryonBackend struct {
+ 	adapts   map[uint64]*adaptState // the household's speaker adaptation, per feature space
+ 
+ 	ntt nttState // Amazon's turn taking, logged only (pryon_ntt_android.go)
++
++	props pryonProps // what plays, as last asked (pryon_props_android.go)
++	poll  propsPoll  // when to ask: feed's, outside mu
+ }
+ 
+ type adaptState struct {
+@@ -297,6 +303,7 @@ func (b *pryonBackend) load(m wake.Model) error {
+ 	b.decs[m.ID] = d
+ 	b.byDec[decID] = m.ID
+ 	b.nttApply(m.ID, d)
++	b.propsTell(m.ID, d)
+ 	slog.Info("wake word on Amazon's engine", "id", m.ID, "phrase", m.Phrase, "model", m.Path)
+ 	return nil
+ }
+@@ -327,8 +334,12 @@ func (b *pryonBackend) unloadLocked(id string) {
+ }
+ 
+ func (b *pryonBackend) feed(frame []int16) (map[string]float64, bool) {
++	want, ask := b.poll.due(len(frame)) // the player and the ring asked outside the lock
+ 	b.mu.Lock()
+ 	defer b.mu.Unlock()
++	if ask {
++		b.propsApply(want)
++	}
+ 	if len(frame) > 0 {
+ 		b.recent = append(b.recent, frame...)
+ 		if over := len(b.recent) - pryonRecent; over > 0 {
+@@ -413,6 +424,8 @@ func (b *pryonBackend) restart(id string, d *pryonDecoder, rc int) {
+ 	if !d.dead {
+ 		b.byDec[decID] = id
+ 		b.nttApply(id, d)
++		d.propsSent = false
++		b.propsTell(id, d)
+ 	}
+ 	if d.dead && was || !d.dead && !was && !d.said.IsZero() && now.Sub(d.said) < 10*time.Second {
+ 		d.unsaid++
+diff --git a/echod/internal/feature/detect/pryon_props_android.go b/echod/internal/feature/detect/pryon_props_android.go
+new file mode 100644
+index 0000000..95fd282
+--- /dev/null
++++ b/echod/internal/feature/detect/pryon_props_android.go
+@@ -0,0 +1,114 @@
++//go:build android && arm && cgo
++
++package detect
++
++/*
++#cgo LDFLAGS: -ldl
++#include <dlfcn.h>
++#include <stdint.h>
++
++// The layout echo-dot-assist recovered (src/include/pryon_api.h): a property's value is an int64 at +8, an event
++// {1, &property}; the library walks count events, takes only 1 in the first word, and stamps them with the decoder's
++// own sample index. Values hold until pushed again.
++typedef struct { const char *name; uint32_t pad; int64_t value; } pryon_prop;
++typedef struct { uint32_t one; const pryon_prop *property; } pryon_prop_event;
++
++static int (*p_push_props)(const char *, const pryon_prop_event *, uint32_t);
++
++// pryon_props tells one decoder what plays. The library is loaded already (pryon_init): this handle is a second one.
++static int pryon_props(const char *decoder, int music, int playback, int alarm) {
++	if (!p_push_props) {
++		void *h = dlopen("/system/lib/libpryon.so", RTLD_NOW | RTLD_GLOBAL);
++		if (!h || !(*(void **)&p_push_props = dlsym(h, "PryonDecoder_PushClientEvents"))) return -1;
++	}
++	pryon_prop props[3] = {{"AudioPlayerState", 0, music}, {"audio_playback", 0, playback}, {"AlarmState", 0, alarm}};
++	pryon_prop_event ev[3];
++	for (int i = 0; i < 3; i++) { ev[i].one = 1; ev[i].property = &props[i]; }
++	return p_push_props(decoder, ev, 3);
++}
++*/
++import "C"
++
++import (
++	"log/slog"
++	"sync/atomic"
++
++	"github.com/HuskerMinion/techo5/echod/internal/feature/media"
++	"github.com/HuskerMinion/techo5/echod/internal/feature/ring"
++)
++
++// Amazon's engine is told what the Echo is playing, as stock's wake word service and echo-dot-assist (hassmic,
++// wake_pryon.c) tell it. A model set's thresholds depend on client properties: the firmware's en-US ALEXA
++// (alexa-wakeworddecoder/alexa_spotter.cfg.json, the Echo Show 5's Fire OS 8149) accepts at 0.92, at 0.84 while
++// AudioPlayerState or audio_playback is 1, and at 0.65 while AlarmState is 1. Without them the word is judged
++// as in a quiet room over the Echo's own music, and "Alexa, stop" over a ringing alarm as any other wake.
++//
++// TECHO5's own allowance for playing (thresholdWithPlayback) never reaches this engine: Pryon reports decisions,
++// not scores, and on Fire OS TECHO5's echo canceller is off (Amazon's front end cancels), which is what gates it.
++//
++// What the room hears is asked every pryonPropsEvery of audio, outside the backend's lock, and a decoder is told
++// only when it changes, and whenever it is made (a load, a restart after the engine ended it).
++
++// pryonProps is what the Echo plays, as the engine's client properties name it.
++type pryonProps struct {
++	music  bool // AudioPlayerState: music, radio or a stream the room hears
++	speech bool // with music, audio_playback: a reply or an announcement sounding
++	alarm  bool // AlarmState: an alarm or a timer ringing
++}
++
++// pryonPropsEvery is how often what plays is asked: a quarter of a second of audio.
++const pryonPropsEvery = pryonRate / 4
++
++// pryonPropsNow is what plays now. A var, for tests, which have no player.
++var pryonPropsNow = func() pryonProps {
++	p := media.Get()
++	if p.Muted() {
++		return pryonProps{alarm: ring.IsSounding()}
++	}
++	return pryonProps{music: p.Audible(), speech: p.Speaking(), alarm: ring.IsSounding()}
++}
++
++// propsPoll is feed's, before it takes the lock: whether a quarter second has passed, and then what plays.
++type propsPoll struct {
++	fed  atomic.Uint64
++	last atomic.Uint64
++}
++
++func (q *propsPoll) due(n int) (pryonProps, bool) {
++	fed := q.fed.Add(uint64(n))
++	if fed-q.last.Load() < pryonPropsEvery {
++		return pryonProps{}, false
++	}
++	q.last.Store(fed)
++	return pryonPropsNow(), true
++}
++
++// propsApply tells every live decoder whose properties differ from want. Called with b.mu held.
++func (b *pryonBackend) propsApply(want pryonProps) {
++	if want != b.props {
++		slog.Info("Amazon's engine: told what plays", "music", want.music, "reply", want.speech, "alarm", want.alarm)
++		b.props = want
++	}
++	for id, d := range b.decs {
++		if !d.dead && (!d.propsSent || d.props != want) {
++			b.propsTell(id, d)
++		}
++	}
++}
++
++// propsTell gives one decoder the properties last asked for. Called with b.mu held.
++func (b *pryonBackend) propsTell(id string, d *pryonDecoder) {
++	p := b.props
++	if rc := C.pryon_props(d.dec, boolInt(p.music), boolInt(p.music || p.speech), boolInt(p.alarm)); rc != 0 {
++		slog.Warn("Amazon's engine: what plays not taken", "id", id, "rc", int(rc))
++		return
++	}
++	d.props, d.propsSent = p, true
++}
++
++func boolInt(v bool) C.int {
++	if v {
++		return 1
++	}
++	return 0
++}
+diff --git a/echod/internal/feature/detect/pryon_props_android_test.go b/echod/internal/feature/detect/pryon_props_android_test.go
+new file mode 100644
+index 0000000..ef872b1
+--- /dev/null
++++ b/echod/internal/feature/detect/pryon_props_android_test.go
+@@ -0,0 +1,66 @@
++//go:build android && arm && cgo
++
++package detect
++
++import (
++	"os"
++	"testing"
++
++	"github.com/HuskerMinion/techo5/echod/internal/lib/wake"
++)
++
++// TestPryonClientProperties: the firmware's libpryon takes what plays (AudioPlayerState, audio_playback,
++// AlarmState) on a decoder when it is made, again when it changes, and on the new decoder after a restart. It
++// needs an Echo's firmware, so it runs only where one is given:
++//
++//	TECHO5_PRYON_MANIFEST=/system/local/models/keyword/en-US/ALEXA/pryon.manifest
++//
++// On an Echo running Fire OS, or in a bionic sandbox holding the firmware's /system (under qemu-arm). What the
++// properties do to the engine's decisions is the model's own: see techo5-fireos's tools/pryon_stream.c -p.
++func TestPryonClientProperties(t *testing.T) {
++	manifest := os.Getenv("TECHO5_PRYON_MANIFEST")
++	if manifest == "" {
++		t.Skip("TECHO5_PRYON_MANIFEST not given")
++	}
++	if _, err := os.Stat("/system/lib/libpryon.so"); err != nil {
++		t.Skip("no /system/lib/libpryon.so")
++	}
++	var now pryonProps
++	was := pryonPropsNow
++	pryonPropsNow = func() pryonProps { return now }
++	defer func() { pryonPropsNow = was }()
++	AlignDir = t.TempDir()
++
++	be, err := newPryonBackend()
++	if err != nil {
++		t.Fatal(err)
++	}
++	b := be.(*pryonBackend)
++	defer b.close()
++	if err := b.load(wake.Model{ID: "amazon_alexa", Phrase: "Alexa", Path: manifest}); err != nil {
++		t.Fatal(err)
++	}
++	d := b.decs["amazon_alexa"]
++	if !d.propsSent || d.props != (pryonProps{}) {
++		t.Fatalf("not told at load: sent %v, %+v", d.propsSent, d.props)
++	}
++	quarter := func() {
++		frame := make([]int16, 160)
++		for i := 0; i < pryonPropsEvery/160; i++ {
++			b.feed(frame)
++		}
++	}
++	for _, p := range []pryonProps{{music: true}, {speech: true}, {alarm: true}, {music: true, alarm: true}, {}} {
++		now = p
++		quarter()
++		if !d.propsSent || d.props != p || b.props != p {
++			t.Fatalf("%+v not taken: sent %v, decoder %+v, backend %+v", p, d.propsSent, d.props, b.props)
++		}
++	}
++	now = pryonProps{music: true}
++	quarter()
++	b.restart("amazon_alexa", d, 0)
++	if d.dead || !d.propsSent || d.props != now {
++		t.Fatalf("not told after a restart: dead %v, sent %v, %+v", d.dead, d.propsSent, d.props)
++	}
++}
+diff --git a/echod/internal/feature/detect/pryon_restart_android_test.go b/echod/internal/feature/detect/pryon_restart_android_test.go
+index 7ca58fc..9bde6c9 100644
+--- a/echod/internal/feature/detect/pryon_restart_android_test.go
++++ b/echod/internal/feature/detect/pryon_restart_android_test.go
+@@ -40,7 +40,8 @@ func TestPryonDecoderRestart(t *testing.T) {
+ 	for i := range samples {
+ 		samples[i] = int16(binary.LittleEndian.Uint16(pcm[2*i:]))
+ 	}
+-	AlignDir = t.TempDir() // no aligner: each accept is reported at once
++	AlignDir = t.TempDir()                                    // no aligner: each accept is reported at once
++	pryonPropsNow = func() pryonProps { return pryonProps{} } // no player here: nothing plays
+ 
+ 	be, err := newPryonBackend()
+ 	if err != nil {

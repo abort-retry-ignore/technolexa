@@ -4,7 +4,7 @@ Both ways can give an Echo Show 5 Amazon's microphone processing and Amazon's wa
 
 ## The two setups
 
-- **technolexa** (this repository): stock Fire OS under echo-dot-assist (hassmic). Amazon's processing runs in Fire OS's audio system, and TECHO5 Panel records it. Amazon's wake word engine runs inside TECHO5 (patches `techo5/0001`, `0002`, `0004`).
+- **technolexa** (this repository): stock Fire OS under echo-dot-assist (hassmic). Amazon's processing runs in Fire OS's audio system, and TECHO5 Panel records it. Amazon's wake word engine runs inside TECHO5 (patches `techo5/0001`, `0002`, `0004`, `0005`).
 - **TECHO5 Linux + FrankenASP + Amazon's wake word:** TECHO5's own Linux, no Fire OS. Amazon's processing runs through TECHO5's **External ASP** interface with FrankenASP's helper. Amazon's wake word needs one of two things:
   - **A TECHO5 patch.** TECHO5 Linux has no way to take a wake from an outside engine: neither External ASP nor the add-on API carries one. It is also built without cgo, so it cannot load Amazon's Android library itself. The patch would be a Pryon backend that runs the engine as a helper process, in a chroot holding the firmware's `/system`. Not built yet.
   - **Or Home Assistant in the middle:** "Wake word on Home Assistant" streams the microphones to HA all the time, and HA asks a Wyoming wake word service that runs Amazon's engine (on the Echo or elsewhere). This works without patches, but every wake then depends on HA and the network.
@@ -36,7 +36,7 @@ What differs between our two Shows' wake counts is the unit and where it stands,
 | TECHO5's own house announcements and calls | Sent, but not received: hassmic's firewall drops port 8181 from the LAN ([gotchas.md](gotchas.md)). Home Assistant's announcements work | Both ways |
 | CPU for the same job | ~1.25 cores of 4 | ~0.8 cores of 2 online (measured 0.93 with the HA round trip, ~0.12 of it the round trip) |
 | Memory available | ~620 MB of 1 GB, swap in use | ~780 MB |
-| Updates | We rebuild with 6 patches per release (Panel's self-updater off) | We rebuild with 1 patch per release (auto-install off), until upstream takes an outside-wake interface. Then none |
+| Updates | We rebuild with 7 patches per release (Panel's self-updater off) | We rebuild with 1 patch per release (auto-install off), until upstream takes an outside-wake interface. Then none |
 | Other glue | hassmic's firewall, `hostwatch.sh` (clock, Wi-Fi), hassmic's one-app internet slot, a way in for Sendspin and the setup page | A boot hook for the helper and the patched build, Amazon's libraries copied to `/data` (~37 MB) |
 | Rollback | hassmic's own satellite in minutes; Fire OS stays installed | TECHO5's A/B slots; External ASP off gives TECHO5's own processing |
 | Models | Any Echo echo-dot-assist supports (see [other-echos.md](other-echos.md)) | Only where FrankenASP has a helper: Show 8 2nd gen and Spot; a Show 5 2nd gen pre-release |
