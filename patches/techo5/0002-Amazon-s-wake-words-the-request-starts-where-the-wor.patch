@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: technolexa <build@localhost>
-Date: Tue, 01 Dec 2026 01:15:05 +0000
-Subject: [PATCH 2/3] Amazon's wake words: the request starts where the word
+Date: Thu, 3 Dec 2026 15:55:09 +1300
+Subject: [PATCH 2/7] Amazon's wake words: the request starts where the word
  ends, by echo-dot-assist's aligner
 
 Amazon's engine reports a word ~150 ms after the point it was sure of, and
@@ -55,7 +55,7 @@ before; the request is taken from the history, nothing is lost.
  create mode 100644 echod/internal/lib/wakealign/wakealign_test.go
 
 diff --git a/echod/internal/feature/detect/contest.go b/echod/internal/feature/detect/contest.go
-index 1471c14..3703b13 100644
+index 1471c148..3703b132 100644
 --- a/echod/internal/feature/detect/contest.go
 +++ b/echod/internal/feature/detect/contest.go
 @@ -6,6 +6,7 @@ import (
@@ -80,7 +80,7 @@ index 1471c14..3703b13 100644
  		nearest.Get().Woke(slot)
  		return
 diff --git a/echod/internal/feature/detect/pryon_android.go b/echod/internal/feature/detect/pryon_android.go
-index 59e802c..a446d2d 100644
+index 59e802cb..a446d2d5 100644
 --- a/echod/internal/feature/detect/pryon_android.go
 +++ b/echod/internal/feature/detect/pryon_android.go
 @@ -144,10 +144,17 @@ import "C"
@@ -384,7 +384,7 @@ index 59e802c..a446d2d 100644
  	defer b.mu.Unlock()
 diff --git a/echod/internal/feature/detect/speechfrom.go b/echod/internal/feature/detect/speechfrom.go
 new file mode 100644
-index 0000000..772aae6
+index 00000000..772aae6f
 --- /dev/null
 +++ b/echod/internal/feature/detect/speechfrom.go
 @@ -0,0 +1,27 @@
@@ -416,12 +416,12 @@ index 0000000..772aae6
 +	return at, ok && time.Since(at) < 3*time.Second
 +}
 diff --git a/echod/internal/feature/voice/conversation.go b/echod/internal/feature/voice/conversation.go
-index 9bd20b5..0363737 100644
+index 00f7d4d7..558f969c 100644
 --- a/echod/internal/feature/voice/conversation.go
 +++ b/echod/internal/feature/voice/conversation.go
-@@ -1336,6 +1336,13 @@ func (c *conversation) start(n nextTurn) (started bool) {
+@@ -1383,6 +1383,13 @@ func (c *conversation) start(n nextTurn) (started bool) {
  	if !n.chimed.IsZero() {
- 		history = sinceChime(history, time.Since(n.chimed))
+ 		history = sinceChime(history, max(c.now().Sub(n.chimed), 0))
  	}
 +	if n.woke && !n.confirmed && !n.followUp {
 +		if from := afterTheWord(slot, history); from != history {
@@ -430,12 +430,12 @@ index 9bd20b5..0363737 100644
 +			history = from
 +		}
 +	}
- 	c.startAudio(slot, n.followUp, hadAudio(n), history, n.chimed)
+ 	c.startAudio(slot, n.followUp, hadAudio(n), history, afterAsk, n.chimed)
  	// The phrase is logged for a follow-up too, because it is what chose the pipeline — not because
  	// anyone said it.
 diff --git a/echod/internal/feature/voice/speechfrom.go b/echod/internal/feature/voice/speechfrom.go
 new file mode 100644
-index 0000000..ed5ce8e
+index 00000000..ed5ce8eb
 --- /dev/null
 +++ b/echod/internal/feature/voice/speechfrom.go
 @@ -0,0 +1,42 @@
@@ -483,7 +483,7 @@ index 0000000..ed5ce8e
 +}
 diff --git a/echod/internal/feature/voice/speechfrom_test.go b/echod/internal/feature/voice/speechfrom_test.go
 new file mode 100644
-index 0000000..00b463a
+index 00000000..00b463a3
 --- /dev/null
 +++ b/echod/internal/feature/voice/speechfrom_test.go
 @@ -0,0 +1,36 @@
@@ -525,7 +525,7 @@ index 0000000..00b463a
 +}
 diff --git a/echod/internal/lib/wakealign/LICENSE.echo-dot-assist b/echod/internal/lib/wakealign/LICENSE.echo-dot-assist
 new file mode 100644
-index 0000000..ace6cc7
+index 00000000..ace6cc75
 --- /dev/null
 +++ b/echod/internal/lib/wakealign/LICENSE.echo-dot-assist
 @@ -0,0 +1,21 @@
@@ -552,7 +552,7 @@ index 0000000..ace6cc7
 +SOFTWARE.
 diff --git a/echod/internal/lib/wakealign/doc.go b/echod/internal/lib/wakealign/doc.go
 new file mode 100644
-index 0000000..6d0e4d2
+index 00000000..6d0e4d24
 --- /dev/null
 +++ b/echod/internal/lib/wakealign/doc.go
 @@ -0,0 +1,3 @@
@@ -561,7 +561,7 @@ index 0000000..6d0e4d2
 +package wakealign
 diff --git a/echod/internal/lib/wakealign/statefile.c b/echod/internal/lib/wakealign/statefile.c
 new file mode 100644
-index 0000000..200684d
+index 00000000..200684d0
 --- /dev/null
 +++ b/echod/internal/lib/wakealign/statefile.c
 @@ -0,0 +1,29 @@
@@ -596,7 +596,7 @@ index 0000000..200684d
 +}
 diff --git a/echod/internal/lib/wakealign/statefile.h b/echod/internal/lib/wakealign/statefile.h
 new file mode 100644
-index 0000000..1780663
+index 00000000..17806631
 --- /dev/null
 +++ b/echod/internal/lib/wakealign/statefile.h
 @@ -0,0 +1,7 @@
@@ -609,7 +609,7 @@ index 0000000..1780663
 +#endif
 diff --git a/echod/internal/lib/wakealign/wakealign.c b/echod/internal/lib/wakealign/wakealign.c
 new file mode 100644
-index 0000000..9a54ca6
+index 00000000..9a54ca63
 --- /dev/null
 +++ b/echod/internal/lib/wakealign/wakealign.c
 @@ -0,0 +1,543 @@
@@ -1158,7 +1158,7 @@ index 0000000..9a54ca6
 +}
 diff --git a/echod/internal/lib/wakealign/wakealign.go b/echod/internal/lib/wakealign/wakealign.go
 new file mode 100644
-index 0000000..1ad2193
+index 00000000..1ad2193e
 --- /dev/null
 +++ b/echod/internal/lib/wakealign/wakealign.go
 @@ -0,0 +1,117 @@
@@ -1281,7 +1281,7 @@ index 0000000..1ad2193
 +}
 diff --git a/echod/internal/lib/wakealign/wakealign.h b/echod/internal/lib/wakealign/wakealign.h
 new file mode 100644
-index 0000000..d8dcf16
+index 00000000..d8dcf160
 --- /dev/null
 +++ b/echod/internal/lib/wakealign/wakealign.h
 @@ -0,0 +1,78 @@
@@ -1365,7 +1365,7 @@ index 0000000..d8dcf16
 +#endif
 diff --git a/echod/internal/lib/wakealign/wakealign_test.go b/echod/internal/lib/wakealign/wakealign_test.go
 new file mode 100644
-index 0000000..cfd4739
+index 00000000..cfd4739f
 --- /dev/null
 +++ b/echod/internal/lib/wakealign/wakealign_test.go
 @@ -0,0 +1,58 @@

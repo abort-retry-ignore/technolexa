@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: technolexa <27756781+abort-retry-ignore@users.noreply.github.com>
-Date: Thu, 3 Dec 2026 15:06:46 +1300
-Subject: [PATCH 5/5] Amazon's engine: told what the Echo plays, as stock and
+From: technolexa <build@localhost>
+Date: Thu, 3 Dec 2026 15:55:10 +1300
+Subject: [PATCH 5/7] Amazon's engine: told what the Echo plays, as stock and
  echo-dot-assist tell it
 
 The firmware's model sets lower their accept threshold while a client
@@ -34,7 +34,7 @@ a restart); TestPryonDecoderRestart unchanged (40 of 40 across the guard).
  create mode 100644 echod/internal/feature/detect/pryon_props_android_test.go
 
 diff --git a/echod/internal/feature/detect/pryon_android.go b/echod/internal/feature/detect/pryon_android.go
-index db95029..73dfcb5 100644
+index db95029c..73dfcb53 100644
 --- a/echod/internal/feature/detect/pryon_android.go
 +++ b/echod/internal/feature/detect/pryon_android.go
 @@ -212,6 +212,9 @@ type pryonDecoder struct {
@@ -89,7 +89,7 @@ index db95029..73dfcb5 100644
  		d.unsaid++
 diff --git a/echod/internal/feature/detect/pryon_props_android.go b/echod/internal/feature/detect/pryon_props_android.go
 new file mode 100644
-index 0000000..95fd282
+index 00000000..95fd282f
 --- /dev/null
 +++ b/echod/internal/feature/detect/pryon_props_android.go
 @@ -0,0 +1,114 @@
@@ -209,7 +209,7 @@ index 0000000..95fd282
 +}
 diff --git a/echod/internal/feature/detect/pryon_props_android_test.go b/echod/internal/feature/detect/pryon_props_android_test.go
 new file mode 100644
-index 0000000..ef872b1
+index 00000000..ef872b12
 --- /dev/null
 +++ b/echod/internal/feature/detect/pryon_props_android_test.go
 @@ -0,0 +1,66 @@
@@ -280,7 +280,7 @@ index 0000000..ef872b1
 +	}
 +}
 diff --git a/echod/internal/feature/detect/pryon_restart_android_test.go b/echod/internal/feature/detect/pryon_restart_android_test.go
-index 7ca58fc..9bde6c9 100644
+index 7ca58fc5..9bde6c9d 100644
 --- a/echod/internal/feature/detect/pryon_restart_android_test.go
 +++ b/echod/internal/feature/detect/pryon_restart_android_test.go
 @@ -40,7 +40,8 @@ func TestPryonDecoderRestart(t *testing.T) {

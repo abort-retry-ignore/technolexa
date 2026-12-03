@@ -1,0 +1,291 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: technolexa <build@localhost>
+Date: Thu, 3 Dec 2026 15:55:10 +1300
+Subject: [PATCH 6/7] Amazon's front end: told when a request is being heard
+ (listening mode)
+
+On an Echo running Fire OS the Panel records Amazon's processed stream
+(VOICE_RECOGNITION: libasp in the audio HAL). While its listening mode is
+on, its echo canceller and interference canceller stop adapting and the
+beam merger keeps its beam group; without it they adapt to the talker and
+take the voice for interference after about 1.5 s. On an Echo Dot 3, with
+the same front end, a quiet sentence sank to 0-3 dB over the floor in the
+processed stream while the raw microphones had it at 8-10 dB; with it,
+within 1 dB of the raw stream for a 4 s sentence (echo-dot-assist,
+main.c listening()). Stock Alexa and echo-dot-assist set it around every
+request; the Panel never did.
+
+lib/asplisten holds it on for as long as a turn's microphone stream runs
+(voice's startAudio, released when the streamer ends), set from a
+goroutine of its own (latest wish wins, cleared once at start). On
+android it calls the front end's binder service through the firmware's
+own tool, as echo-dot-assist does: service call audiosignalprocessor 3
+i32 146 i32 4 i32 <0|1> i32 4. An app may: checked on an Echo Show 5
+(Fire OS 8149) as the Panel's uid and SELinux context. Where the service
+is absent (any other Android) nothing is sent; other builds do nothing.
+---
+ echod/internal/feature/voice/conversation.go  |  5 ++
+ echod/internal/lib/asplisten/asplisten.go     | 76 +++++++++++++++++++
+ .../lib/asplisten/asplisten_android.go        | 64 ++++++++++++++++
+ .../internal/lib/asplisten/asplisten_test.go  | 71 +++++++++++++++++
+ 4 files changed, 216 insertions(+)
+ create mode 100644 echod/internal/lib/asplisten/asplisten.go
+ create mode 100644 echod/internal/lib/asplisten/asplisten_android.go
+ create mode 100644 echod/internal/lib/asplisten/asplisten_test.go
+
+diff --git a/echod/internal/feature/voice/conversation.go b/echod/internal/feature/voice/conversation.go
+index 558f969c..e5848726 100644
+--- a/echod/internal/feature/voice/conversation.go
++++ b/echod/internal/feature/voice/conversation.go
+@@ -26,6 +26,7 @@ import (
+ 	"github.com/HuskerMinion/techo5/echod/internal/hardware/mic"
+ 	"github.com/HuskerMinion/techo5/echod/internal/hardware/speaker"
+ 	"github.com/HuskerMinion/techo5/echod/internal/lib/agc"
++	"github.com/HuskerMinion/techo5/echod/internal/lib/asplisten"
+ 	"github.com/HuskerMinion/techo5/echod/internal/lib/endpoint"
+ 	"github.com/HuskerMinion/techo5/echod/internal/lib/safe"
+ 	"github.com/HuskerMinion/techo5/echod/internal/lib/triggers"
+@@ -1968,10 +1969,14 @@ func (c *conversation) startAudio(slot int, followUp, continued bool, history, a
+ 	// A call up meanwhile holds the far end back from the room for as long as this listens (phone's
+ 	// playFarEnd), so the caller does not speak into the turn.
+ 	listened := phone.Get().TurnListening()
++	// On an Echo running Fire OS the microphone is Amazon's front end, which keeps adapting its cancellers to
++	// whoever talks unless told a request is being heard (lib/asplisten): held for as long as this stream runs.
++	heard := asplisten.Hold()
+ 	streams.Add(1)
+ 	safe.Go("turn audio", func() {
+ 		defer streams.Done()
+ 		defer listened()
++		defer heard()
+ 		c.stream(ctx, be, slot, followUp, continued, id, history, afterAsk, chimed)
+ 	})
+ }
+diff --git a/echod/internal/lib/asplisten/asplisten.go b/echod/internal/lib/asplisten/asplisten.go
+new file mode 100644
+index 00000000..05743d35
+--- /dev/null
++++ b/echod/internal/lib/asplisten/asplisten.go
+@@ -0,0 +1,76 @@
++// Package asplisten tells Amazon's audio front end when somebody is talking to the device: TECHO5 Panel on an Echo
++// still running Fire OS, whose microphone is Amazon's processed stream (VOICE_RECOGNITION, libasp in the audio HAL).
++//
++// While the front end's listening mode is on, its echo canceller (AEC_V2) and interference canceller (ARA_V2) stop
++// adapting and the beam merger keeps its beam group. Without it they adapt to the talker and take the voice for
++// interference after about 1.5 s: on an Echo Dot 3 (the same libasp design) a quiet sentence sank to 0-3 dB over the
++// floor in the processed stream while the raw microphones still had it at 8-10 dB; with it the processed stream stayed
++// within 1 dB of the raw one for a 4 s sentence (echo-dot-assist, hassmic main.c listening(), measured 2026-09-30).
++// Stock Alexa sets it around every request, and so does echo-dot-assist; the front end has no timeout of its own.
++//
++// A request holds it (Hold) for as long as its microphone stream runs. The mode is set from a goroutine of its own,
++// latest wish wins, so a turn never waits on it (the Android side runs a tool, about 0.1 s); it is cleared once at
++// start, in case the daemon died while listening. Every build but android's has no front end to tell: Hold does nothing.
++package asplisten
++
++import (
++	"log/slog"
++	"sync"
++	"sync/atomic"
++)
++
++// apply sets the front end's listening mode. nil where there is none.
++var apply func(on bool) error
++
++var (
++	held  atomic.Int32
++	start sync.Once
++	kick  = make(chan struct{}, 1)
++)
++
++// Hold says a request is being listened to, until the func it returns is called (more calls do nothing).
++func Hold() (release func()) {
++	if apply == nil {
++		return func() {}
++	}
++	start.Do(func() { go loop() })
++	held.Add(1)
++	poke()
++	var done atomic.Bool
++	return func() {
++		if done.CompareAndSwap(false, true) {
++			held.Add(-1)
++			poke()
++		}
++	}
++}
++
++func poke() {
++	select {
++	case kick <- struct{}{}:
++	default:
++	}
++}
++
++// loop applies the wanted state: cleared first, then on while anything holds it. A failed set is tried again at the
++// next change.
++func loop() {
++	is, want := -1, 0
++	for {
++		if want != is {
++			if err := apply(want == 1); err != nil {
++				slog.Warn("Amazon's front end: listening mode not set", "on", want == 1, "err", err)
++			} else {
++				if is >= 0 || want == 1 {
++					slog.Info("Amazon's front end: listening mode", "on", want == 1)
++				}
++				is = want
++			}
++		}
++		<-kick
++		want = 0
++		if held.Load() > 0 {
++			want = 1
++		}
++	}
++}
+diff --git a/echod/internal/lib/asplisten/asplisten_android.go b/echod/internal/lib/asplisten/asplisten_android.go
+new file mode 100644
+index 00000000..02382a8d
+--- /dev/null
++++ b/echod/internal/lib/asplisten/asplisten_android.go
+@@ -0,0 +1,64 @@
++//go:build android
++
++package asplisten
++
++import (
++	"context"
++	"fmt"
++	"log/slog"
++	"os/exec"
++	"strings"
++	"sync"
++	"time"
++)
++
++// The front end's binder service on Fire OS ("audiosignalprocessor", com.amazon.asp.IAudioSignalProcessor),
++// transaction 3 = command(int cmd, byte[] in, byte[] out), reached through the firmware's own service tool as
++// echo-dot-assist does it (afe_parcel.c), so no binder library is needed: SET_LISTENING_MODE is 146, its input one
++// int32. An app may call it (checked on an Echo Show 5, Fire OS 8149, as the Panel's own uid and SELinux context,
++// 2026-12-03). An Android tablet without Amazon's front end has no such service: then nothing is sent.
++const (
++	serviceTool = "/system/bin/service"
++	aspService  = "audiosignalprocessor"
++	setListen   = "146"
++)
++
++var (
++	look   sync.Once
++	absent bool
++)
++
++func init() { apply = setListening }
++
++func setListening(on bool) error {
++	look.Do(func() {
++		out, err := run("check", aspService)
++		absent = err != nil || !strings.Contains(out, ": found")
++		if absent {
++			slog.Info("no Amazon front end here (no " + aspService + " service): its listening mode is not used")
++		}
++	})
++	if absent {
++		return nil
++	}
++	v := "0"
++	if on {
++		v = "1"
++	}
++	out, err := run("call", aspService, "3", "i32", setListen, "i32", "4", "i32", v, "i32", "4")
++	if err != nil {
++		return err
++	}
++	// "Result: Parcel(00000000 00000000 ...)": no exception, status 0
++	if !strings.Contains(out, "Parcel(00000000 00000000 ") {
++		return fmt.Errorf("refused: %s", strings.TrimSpace(out))
++	}
++	return nil
++}
++
++func run(args ...string) (string, error) {
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	b, err := exec.CommandContext(ctx, serviceTool, args...).CombinedOutput()
++	return string(b), err
++}
+diff --git a/echod/internal/lib/asplisten/asplisten_test.go b/echod/internal/lib/asplisten/asplisten_test.go
+new file mode 100644
+index 00000000..d9311693
+--- /dev/null
++++ b/echod/internal/lib/asplisten/asplisten_test.go
+@@ -0,0 +1,71 @@
++package asplisten
++
++import (
++	"sync"
++	"testing"
++	"time"
++)
++
++// TestHold: cleared at start, on while any request holds it, off once the last lets go; a second release does
++// nothing; a failed set is tried again at the next change.
++func TestHold(t *testing.T) {
++	var mu sync.Mutex
++	var got []bool
++	fail := false
++	apply = func(on bool) error {
++		mu.Lock()
++		defer mu.Unlock()
++		got = append(got, on)
++		if fail {
++			fail = false
++			return errTest
++		}
++		return nil
++	}
++	defer func() { apply = nil }()
++	settle := func(want []bool) {
++		t.Helper()
++		deadline := time.Now().Add(2 * time.Second)
++		for {
++			mu.Lock()
++			ok := len(got) == len(want)
++			for i := 0; ok && i < len(want); i++ {
++				ok = got[i] == want[i]
++			}
++			g := append([]bool(nil), got...)
++			mu.Unlock()
++			if ok {
++				return
++			}
++			if time.Now().After(deadline) {
++				t.Fatalf("set %v, want %v", g, want)
++			}
++			time.Sleep(5 * time.Millisecond)
++		}
++	}
++	a := Hold()
++	settle([]bool{false, true})
++	b := Hold()
++	a()
++	a()
++	time.Sleep(50 * time.Millisecond)
++	settle([]bool{false, true}) // b still holds it
++	b()
++	settle([]bool{false, true, false})
++	mu.Lock()
++	fail = true
++	mu.Unlock()
++	c := Hold()
++	settle([]bool{false, true, false, true}) // refused once
++	c()
++	d := Hold()
++	settle([]bool{false, true, false, true, true}) // asked again, and taken
++	d()
++	settle([]bool{false, true, false, true, true, false})
++}
++
++type testErr string
++
++func (e testErr) Error() string { return string(e) }
++
++const errTest = testErr("refused")

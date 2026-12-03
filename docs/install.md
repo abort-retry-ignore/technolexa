@@ -4,7 +4,7 @@ This is the order that worked on one device in December 2026. Commands run as ro
 
 ## 0. Before you start
 
-- **Device:** the Echo on stock Fire OS with **echo-dot-assist (hassmic)** installed and working: root, Alexa's apps disabled, lockdown on, its satellite answering in Home Assistant. Follow echo-dot-assist's own instructions for your model. On ours it wrote Fire OS 6574.1 build 8149 and a rooted boot image from TWRP on an already-unlocked Show. The Echo Show 5 2nd gen installs the same way under echo-dot-assist; technolexa itself is untested there ([other-echos.md](other-echos.md)).
+- **Device:** the Echo on stock Fire OS with **echo-dot-assist (hassmic)** installed and working (tested with its build 2026.11.24.013218; for newer ones see [updating.md](updating.md) "echo-dot-assist"): root, Alexa's apps disabled, lockdown on, its satellite answering in Home Assistant. Follow echo-dot-assist's own instructions for your model. On ours it wrote Fire OS 6574.1 build 8149 and a rooted boot image from TWRP on an already-unlocked Show. The Echo Show 5 2nd gen installs the same way under echo-dot-assist; technolexa itself is untested there ([other-echos.md](other-echos.md)).
 - **Backups:** a raw backup of every partition except `cache`, with hashes checked ([rollback.md](rollback.md)).
 - **USB:** keep a USB cable to a PC with `adb` within reach for the first days. Network access can disappear while you change things.
 - **PC:** Linux with Go (it fetches the pinned toolchain itself), JDK 17, `git`, Python 3. An Android SDK layout under `$SDK` (default `~/.cache/technolexa/sdk`) with `build-tools/34.0.0`, `platforms/android-34` and the NDK version in `upstream.json` (`ndk/28.2.13676358`).
@@ -123,7 +123,8 @@ The same block stops **TECHO5's own house announcements, calls and Drop In** fro
 
 ## 9. Checks after install
 
-- Say "Alexa, what time is it?". The device log shows `Amazon's engine: accept …`, then `wake word aligned …`, then `turn: the request starts where the word ended …`, and STT gets the request without "-xa".
+- Say "Alexa, what time is it?". The device log shows `Amazon's engine: accept …`, then `wake word aligned …`, then `turn: the request starts where the word ended …`, `Amazon's front end: listening mode on=true` and, when the turn ends, `on=false`. STT gets the request without "-xa".
+- Checks that need nobody at the Echo: [testing.md](testing.md) "On the Echo, without anyone there".
 - Set a 10-second timer and say "stop" while it rings.
 - From another Echo, say "Alexa, broadcast dinner is ready". Home Assistant's built-in broadcast announces it on every other satellite that supports announcements, this one included. It needs a pipeline that tries local intents first or an agent with the Assist API.
 - Play music and wake it over the music.

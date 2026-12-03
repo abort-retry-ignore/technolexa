@@ -25,6 +25,11 @@
 #   internet  Says (once, at start) if TECHO5 Panel lost its egress slot (hassmic device.conf KIOSK_PACKAGE).
 #   wi-fi     Android's Wi-Fi sleep policy kept at "never" (2); address changes logged; 5 minutes without an address
 #             while Wi-Fi is on: Wi-Fi switched off and on once (not again for 30 min).
+#   memory    One line an hour: system_server's PSS against its soft limit in Amazon's memory guardrail
+#             (perfrecoveryd, which SIGTERMs a listed process over its soft limit once the Echo has been idle 15 min,
+#             and without Alexa it always is), its pid and the uptime (a new pid, uptime on: it was restarted; uptime
+#             from 0: a reboot), MemAvailable, and whether perfrecoveryd runs (newer echo-dot-assist builds stop it).
+#             Only logged: read these lines from your own monitoring (docs/gotchas.md "memory guardrail").
 #
 # Log: /data/local/technolexa/hostwatch.log (one old copy, .1). Stop: kill "$(cat /data/local/technolexa/hostwatch.pid)".
 # Never "pkill -f hostwatch": it matches the shell that runs it.
@@ -43,6 +48,8 @@ CLOUD_EVERY=60
 WIFI_NOADDR=300
 WIFI_TOGGLE_GAP=1800
 WLAN=wlan0
+MEM_EVERY=3600
+GUARD=/system/etc/perfrecoveryd/perfrecoveryd_memory_guardrail.json
 
 D=/data/local/hassmic/ota/current
 [ -f $D/lockdown.sh ] || D=/system/hassmic
@@ -184,6 +191,14 @@ wifi_check() {
     svc wifi disable; sleep 3; svc wifi enable
 }
 
+mem_check() {
+    local pss lim avail
+    pss=$(timeout 30 dumpsys meminfo system_server 2>/dev/null | sed -n 's/^ *TOTAL *\([0-9][0-9]*\).*/\1/p' | head -n 1)
+    lim=$(sed -n '/"system_server"/,/}/s/.*"soft_memory_limit": *\([0-9][0-9]*\).*/\1/p' $GUARD 2>/dev/null | head -n 1)
+    avail=$(sed -n 's/^MemAvailable: *\([0-9][0-9]*\).*/\1/p' /proc/meminfo)
+    say "memory: system_server pss_kb=${pss:-?} soft_limit_kb=${lim:-none} pid=$(pidof system_server) up_s=$(up) mem_available_kb=${avail:-?} perfrecoveryd=$(getprop init.svc.perfrecoveryd)"
+}
+
 i=0
 while [ "$(getprop sys.boot_completed)" != 1 ] && [ $i -lt 300 ]; do sleep 2; i=$((i + 1)); done
 rotate_log
@@ -195,7 +210,7 @@ say "== hostwatch start, uptime $(up)s, hassmic files from $D, time zone $(getpr
     say "!! TECHO5 Panel has no internet (radar fails): $D/device.conf KIOSK_PACKAGE=${KIOSK_PACKAGE:-empty}, a hassmic update? technolexa docs/install.md"
 cloud_check
 
-next_clock=0 next_fw=0 next_cloud=$(( $(up) + CLOUD_EVERY )) next_policy=0
+next_clock=0 next_fw=0 next_cloud=$(( $(up) + CLOUD_EVERY )) next_policy=0 next_mem=$(( $(up) + 120 ))
 while :; do
     n=$(up)
     wifi_check
@@ -206,5 +221,6 @@ while :; do
     [ $n -ge $next_fw ] && { fw_check; next_fw=$((n + FW_EVERY)); }
     [ $n -ge $next_cloud ] && { cloud_check; rotate_log; next_cloud=$((n + CLOUD_EVERY)); }
     [ $n -ge $next_policy ] && { wifi_policy; next_policy=$((n + 600)); }
+    [ $n -ge $next_mem ] && { mem_check; next_mem=$((n + MEM_EVERY)); }
     sleep 10
 done

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: technolexa <build@localhost>
-Date: Tue, 01 Dec 2026 06:36:34 +0000
-Subject: [PATCH 3/3] Amazon's engine: natural turn taking, logged only
+Date: Thu, 3 Dec 2026 15:55:09 +1300
+Subject: [PATCH 3/7] Amazon's engine: natural turn taking, logged only
 
 The firmware's Alexa model set (en-US ALEXA, nttfusionconfig/) also decides
 whether speech is meant for the device, for a follow-up without the wake
@@ -27,7 +27,7 @@ wake.
  create mode 100644 echod/internal/feature/detect/pryon_ntt_android.go
 
 diff --git a/echod/internal/feature/detect/pryon_android.go b/echod/internal/feature/detect/pryon_android.go
-index a446d2d..b180b97 100644
+index a446d2d5..b180b97f 100644
 --- a/echod/internal/feature/detect/pryon_android.go
 +++ b/echod/internal/feature/detect/pryon_android.go
 @@ -73,6 +73,8 @@ static void on_log(int level, const char *tag, const char *msg) {
@@ -66,7 +66,7 @@ index a446d2d..b180b97 100644
  
 diff --git a/echod/internal/feature/detect/pryon_ntt_android.go b/echod/internal/feature/detect/pryon_ntt_android.go
 new file mode 100644
-index 0000000..ac64626
+index 00000000..ac64626f
 --- /dev/null
 +++ b/echod/internal/feature/detect/pryon_ntt_android.go
 @@ -0,0 +1,433 @@

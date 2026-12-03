@@ -8,6 +8,7 @@ You are helping someone run TECHO5 on an Echo's own Fire OS with Amazon's microp
 2. [docs/install.md](docs/install.md): the runbook, in order.
 3. [docs/gotchas.md](docs/gotchas.md): everything that went wrong once. Don't repeat it.
 4. [docs/comparison.md](docs/comparison.md) if the person is choosing between technolexa and TECHO5 Linux with Amazon's pieces.
+5. [docs/testing.md](docs/testing.md) before installing a change on an Echo, above all one nobody can reach in person.
 
 ## Hard rules
 
@@ -27,7 +28,7 @@ You are helping someone run TECHO5 on an Echo's own Fire OS with Amazon's microp
 |---|---|
 | Amazon wake word engine | `/system/lib/libpryon.so` (needs libfst, libfstfar, libc++_shared from `/system/lib`) |
 | Wake word models | `/system/local/models/keyword/<locale>/{ALEXA,AMAZON,COMPUTER,ECHO}` |
-| Amazon microphone processing | `/system/lib/libasp.so`, run inside `audioserver` by the audio HAL (`audio.primary.mt8163.so`); data in `/system/vendor/etc/audio-algorithms/` |
+| Amazon microphone processing | `/system/lib/libasp.so`, run inside `audioserver` by the audio HAL (`audio.primary.mt8163.so`); data in `/system/vendor/etc/audio-algorithms/`; its binder service `audiosignalprocessor` (listening mode: command 146) |
 | hassmic | `/data/local/hassmic/` (installed copy in `ota/current/`, settings `hassmic.conf`, model list `device.conf`), fallback `/system/hassmic/`; init services `hassmic` (satellite) and `hassmic_fw` (firewall) |
 | Word aligner models (from hassmic) | `/system/hassmic/alexa-en-US.wa`, `/system/hassmic/english_mfa.was` |
 | TECHO5 Panel | package `app.techo5.panel`, state `/data/data/app.techo5.panel/files/`, log in logcat tags `techo5`, `techo5-panel` (no log file) |
@@ -40,7 +41,8 @@ Fire OS has toybox, `am`, `pm`, `cmd`, `settings`, `svc`, `logcat`, `input`, `sc
 ```sh
 adb shell 'pidof audioserver; ps -A | grep -E "techo5|libechod"'           # Amazon's audio service and TECHO5's daemon
 adb shell 'logcat -d -s techo5 | grep -E "wake word (loaded|ready)|engine=pryon" | tail'
-adb shell 'logcat -d -s techo5 | grep "Amazon.s engine" | tail'            # accepts, near misses, alignment
+adb shell 'logcat -d -s techo5 | grep "Amazon.s engine" | tail'            # accepts, near misses, alignment, what plays
+adb shell 'logcat -d -s techo5 | grep "listening mode" | tail'             # on at each turn, off after (0006)
 adb shell 'getprop init.svc.hassmic; getprop init.svc.hassmic_fw'          # stopped / running
 adb shell 'tail -20 /data/local/technolexa/hostwatch.log'
 ```

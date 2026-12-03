@@ -1,0 +1,226 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: technolexa <build@localhost>
+Date: Thu, 3 Dec 2026 15:55:10 +1300
+Subject: [PATCH 7/7] Amazon's engine: only the word's own keyword wakes
+ ("Alexa, stop" is one wake)
+
+The firmware's en-US ALEXA set spots STOP for a moment after its word, and
+reports it as an accept like the word. The backend took any accept for a
+wake, so "Alexa, stop" came as two wakes, the second opening a turn of its
+own (an Echo Show 5's log had three such pairs, 0.7-1.6 s apart, one right after
+a wake that silenced a ring). echo-dot-assist hands STOP to its stop action
+and ignores other keywords; here the turn the word opened hears the "stop".
+
+Each decoder knows its word's keyword, the folder its model set is in
+(.../en-US/ALEXA/pryon.manifest: ALEXA); a result for another keyword is
+logged and dropped. A decoder whose keyword cannot be told takes every one.
+
+Checked with the firmware's libpryon under qemu: a synthetic "Alexa...
+stop." in two Piper voices gives ALEXA then STOP, both accepts;
+TestPryonStopIsNoWake: two phrases, two wakes, both STOPs dropped.
+---
+ .../internal/feature/detect/pryon_android.go  | 14 +++-
+ .../internal/feature/detect/pryon_keyword.go  | 23 ++++++
+ .../feature/detect/pryon_keyword_test.go      | 23 ++++++
+ .../feature/detect/pryon_stop_android_test.go | 79 +++++++++++++++++++
+ 4 files changed, 138 insertions(+), 1 deletion(-)
+ create mode 100644 echod/internal/feature/detect/pryon_keyword.go
+ create mode 100644 echod/internal/feature/detect/pryon_keyword_test.go
+ create mode 100644 echod/internal/feature/detect/pryon_stop_android_test.go
+
+diff --git a/echod/internal/feature/detect/pryon_android.go b/echod/internal/feature/detect/pryon_android.go
+index 73dfcb53..3ce16792 100644
+--- a/echod/internal/feature/detect/pryon_android.go
++++ b/echod/internal/feature/detect/pryon_android.go
+@@ -56,6 +56,7 @@ static int (*p_decoder_delete)(const char *);
+ 
+ typedef struct {
+ 	char decoder[48];
++	char keyword[24];
+ 	int32_t type;
+ 	uint64_t begin, end;
+ } pryon_event;
+@@ -79,6 +80,7 @@ static void on_result(const char *decoder, pryon_result *r) {
+ 	if (queued < PRYON_QUEUE) {
+ 		pryon_event *e = &queue[queued++];
+ 		snprintf(e->decoder, sizeof e->decoder, "%s", decoder);
++		snprintf(e->keyword, sizeof e->keyword, "%s", r->keyword ? r->keyword : "");
+ 		e->type = r->type;
+ 		e->begin = r->begin;
+ 		e->end = r->end;
+@@ -206,6 +208,7 @@ type pryonDecoder struct {
+ 	at       uint64           // samples pushed: the decoder's clock
+ 	base     uint64           // the backend's count when it was made, which maps the decoder's clock onto recent
+ 	align    *wakealign.Model // nil: none for this word
++	keyword  string           // the word's own keyword in its model set ("ALEXA"); others it reports are no wake
+ 	pending  *pryonWord       // an accept waiting for its alignment
+ 
+ 	// A decoder that ended itself (restart): dead while none could be made since, nothing pushed to it then.
+@@ -291,7 +294,8 @@ func (b *pryonBackend) load(m wake.Model) error {
+ 	b.serial++
+ 	setID := fmt.Sprintf("techo5-ms-%d", b.serial)
+ 	decID := fmt.Sprintf("techo5-dec-%d", b.serial)
+-	d := &pryonDecoder{set: C.CString(setID), dec: C.CString(decID), base: b.total, align: alignerFor(m.ID)}
++	d := &pryonDecoder{set: C.CString(setID), dec: C.CString(decID), base: b.total, align: alignerFor(m.ID),
++		keyword: pryonKeyword(m.Path)}
+ 	manifest := C.CString(m.Path)
+ 	defer C.free(unsafe.Pointer(manifest))
+ 	if rc := C.pryon_open(d.set, d.dec, manifest); rc != 0 {
+@@ -374,6 +378,14 @@ func (b *pryonBackend) feed(frame []int16) (map[string]float64, bool) {
+ 		}
+ 		d := b.decs[id]
+ 		lag := float64(d.at-uint64(e.end)) / 16
++		if kw := C.GoString(&e.keyword[0]); !pryonOwnKeyword(d.keyword, kw) {
++			// The ALEXA set also spots STOP for a moment after the word ("Alexa, stop"): that is the request, not
++			// a second wake. echo-dot-assist hands it to its stop action; here the turn the word opened hears it.
++			if int(e._type) == pryonAccept {
++				slog.Info("Amazon's engine: another keyword of the set, not a wake", "id", id, "keyword", kw)
++			}
++			continue
++		}
+ 		switch int(e._type) {
+ 		case pryonAccept:
+ 			slog.Info("Amazon's engine: accept", "id", id, "word_ms", float64(uint64(e.end)-uint64(e.begin))/16, "reported_after_ms", lag)
+diff --git a/echod/internal/feature/detect/pryon_keyword.go b/echod/internal/feature/detect/pryon_keyword.go
+new file mode 100644
+index 00000000..7676f7ef
+--- /dev/null
++++ b/echod/internal/feature/detect/pryon_keyword.go
+@@ -0,0 +1,23 @@
++package detect
++
++import (
++	"path/filepath"
++	"strings"
++)
++
++// pryonKeyword is the keyword a firmware model set reports for its own word: the folder it is in, as Fire OS lays
++// them out (/system/local/models/keyword/<locale>/<WORD>/pryon.manifest). "" where the path says nothing.
++func pryonKeyword(manifest string) string {
++	dir := filepath.Base(filepath.Dir(manifest))
++	if dir == "." || dir == "/" || dir == "" {
++		return ""
++	}
++	return strings.ToUpper(dir)
++}
++
++// pryonOwnKeyword is whether a result's keyword is the decoder's own word. A set reports others too: en-US ALEXA
++// spots STOP for a moment after its word, so "Alexa, stop" came as two accepts, the second taken for another wake. A
++// decoder whose keyword is not known takes every one, as before.
++func pryonOwnKeyword(own, got string) bool {
++	return own == "" || strings.EqualFold(own, got)
++}
+diff --git a/echod/internal/feature/detect/pryon_keyword_test.go b/echod/internal/feature/detect/pryon_keyword_test.go
+new file mode 100644
+index 00000000..fdcaedee
+--- /dev/null
++++ b/echod/internal/feature/detect/pryon_keyword_test.go
+@@ -0,0 +1,23 @@
++package detect
++
++import "testing"
++
++func TestPryonKeyword(t *testing.T) {
++	for path, want := range map[string]string{
++		"/system/local/models/keyword/en-US/ALEXA/pryon.manifest":    "ALEXA",
++		"/system/local/models/keyword/en-US/COMPUTER/pryon.manifest": "COMPUTER",
++		"pryon.manifest": "",
++	} {
++		if got := pryonKeyword(path); got != want {
++			t.Errorf("%s: %q, want %q", path, got, want)
++		}
++	}
++	for _, c := range []struct {
++		own, got string
++		ok       bool
++	}{{"ALEXA", "ALEXA", true}, {"ALEXA", "alexa", true}, {"ALEXA", "STOP", false}, {"ALEXA", "HEY_DISNEY", false}, {"", "STOP", true}} {
++		if pryonOwnKeyword(c.own, c.got) != c.ok {
++			t.Errorf("own %q got %q: want %v", c.own, c.got, c.ok)
++		}
++	}
++}
+diff --git a/echod/internal/feature/detect/pryon_stop_android_test.go b/echod/internal/feature/detect/pryon_stop_android_test.go
+new file mode 100644
+index 00000000..f85062fa
+--- /dev/null
++++ b/echod/internal/feature/detect/pryon_stop_android_test.go
+@@ -0,0 +1,79 @@
++//go:build android && arm && cgo
++
++package detect
++
++import (
++	"encoding/binary"
++	"os"
++	"testing"
++	"time"
++
++	"github.com/HuskerMinion/techo5/echod/internal/lib/wake"
++)
++
++// TestPryonStopIsNoWake: the firmware's en-US ALEXA set reports STOP as an accept for a moment after its word, so
++// "Alexa, stop" came to the backend as two accepts and the second was taken for another wake. Only the word's own
++// keyword wakes now. It needs an Echo's firmware and a recording of "Alexa, stop" said once or more, so it runs
++// only where they are given:
++//
++//	TECHO5_PRYON_MANIFEST=/system/local/models/keyword/en-US/ALEXA/pryon.manifest
++//	TECHO5_PRYON_STOP_WAV=<16 kHz mono 16-bit, "Alexa ... stop" with a pause between phrases>
++//	TECHO5_PRYON_STOP_TIMES=<how many times it is said>
++//
++// On an Echo running Fire OS, or in a bionic sandbox holding the firmware's /system (under qemu-arm).
++func TestPryonStopIsNoWake(t *testing.T) {
++	manifest, wav := os.Getenv("TECHO5_PRYON_MANIFEST"), os.Getenv("TECHO5_PRYON_STOP_WAV")
++	if manifest == "" || wav == "" {
++		t.Skip("TECHO5_PRYON_MANIFEST and TECHO5_PRYON_STOP_WAV not given")
++	}
++	if _, err := os.Stat("/system/lib/libpryon.so"); err != nil {
++		t.Skip("no /system/lib/libpryon.so")
++	}
++	times := 1
++	if s := os.Getenv("TECHO5_PRYON_STOP_TIMES"); s != "" {
++		times = int(s[0] - '0')
++	}
++	raw, err := os.ReadFile(wav)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(raw) < 44 || string(raw[:4]) != "RIFF" || binary.LittleEndian.Uint32(raw[24:]) != 16000 {
++		t.Fatal("want a 16 kHz WAV")
++	}
++	pcm := raw[44:]
++	samples := make([]int16, len(pcm)/2)
++	for i := range samples {
++		samples[i] = int16(binary.LittleEndian.Uint16(pcm[2*i:]))
++	}
++	AlignDir = t.TempDir() // no aligner: each accept is reported at once
++	pryonPropsNow = func() pryonProps { return pryonProps{} }
++
++	be, err := newPryonBackend()
++	if err != nil {
++		t.Fatal(err)
++	}
++	b := be.(*pryonBackend)
++	defer b.close()
++	if err := b.load(wake.Model{ID: "amazon_alexa", Phrase: "Alexa", Path: manifest}); err != nil {
++		t.Fatal(err)
++	}
++	const frame = 160
++	wakes := 0
++	start := time.Now()
++	for at := 0; at+frame <= len(samples)+2*pryonRate; at += frame {
++		if due := start.Add(time.Duration(at) * time.Second / pryonRate); time.Until(due) > 0 {
++			time.Sleep(time.Until(due))
++		}
++		in := make([]int16, frame)
++		if at+frame <= len(samples) {
++			in = samples[at : at+frame]
++		}
++		if scores, _ := b.feed(in); scores["amazon_alexa"] == 1 {
++			wakes++
++		}
++	}
++	t.Logf("%d wakes for %d \"Alexa, stop\"", wakes, times)
++	if wakes != times {
++		t.Errorf("%d wakes, want %d: STOP taken for the wake word?", wakes, times)
++	}
++}

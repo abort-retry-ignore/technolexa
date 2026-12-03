@@ -2,7 +2,7 @@
 
 The real [TECHO5](https://github.com/HuskerMinion/techo5) Panel running on an Echo's own Fire OS. It uses **Amazon's microphone processing and Amazon's wake word engine**, both from the device's own firmware. TECHO5 does everything else: screens, the Home Assistant voice satellite (ESPHome API), timers, alarms, announcements and Sendspin music.
 
-**Status (2026-12-03):** in daily use on one **Echo Show 5 (1st gen, `checkers`)**, Fire OS 6574.1 build 8149, under [echo-dot-assist](https://github.com/Gamer92000/echo-dot-assist) (hassmic). No other model has been tried. The Echo Show 5 2nd gen is the likely next one: echo-dot-assist supports it the same way ([docs/other-echos.md](docs/other-echos.md)).
+**Status (2026-12-03):** in daily use on one **Echo Show 5 (1st gen, `checkers`)**, Fire OS 6574.1 build 8149, under [echo-dot-assist](https://github.com/Gamer92000/echo-dot-assist) (hassmic) build 2026.11.24.013218 (beta). Built from techo5 v1.6.61 and techo5-panel v0.1.470628 with the patches here. No other model has been tried. The Echo Show 5 2nd gen is the likely next one: echo-dot-assist supports it the same way ([docs/other-echos.md](docs/other-echos.md)).
 
 > Not affiliated with Amazon, TECHO5 or echo-dot-assist. Alexa and Echo are trademarks of Amazon. This repository contains **no Amazon code, firmware, models or calibration data**: the patched TECHO5 loads Amazon's libraries and models at run time from the device's own `/system`.
 
@@ -43,11 +43,11 @@ Details: [docs/architecture.md](docs/architecture.md).
 |---|---|
 | `build.sh`, `upstream.json`, `fetch-models.py` | Reproducible APK build: upstream techo5 + techo5-panel at pinned tag/commit pairs, `patches/` applied with `git am`, upstream's own `tools/build-apk.sh` |
 | `patches/techo5-panel/` | Android 7.1 (API 25) support: build level, guarded API-26 calls, direct-boot-aware Home |
-| `patches/techo5/` | 0001: Amazon's wake word engine (Pryon) as a TECHO5 wake backend. 0002: echo-dot-assist's word aligner, so the request starts where "Alexa" ends. 0003: Amazon's natural turn taking, **logged only** (research). 0004: the engine's decoder made again when it ends itself after a burst of detections. 0005: the engine told what the Echo plays (music, a reply, a ringing alarm), so it uses Amazon's lower thresholds then, as stock does |
+| `patches/techo5/` | 0001: Amazon's wake word engine (Pryon) as a TECHO5 wake backend. 0002: echo-dot-assist's word aligner, so the request starts where "Alexa" ends. 0003: Amazon's natural turn taking, **logged only** (research). 0004: the engine's decoder made again when it ends itself after a burst of detections. 0005: the engine told what the Echo plays (music, a reply, a ringing alarm), so it uses Amazon's lower thresholds then, as stock does. 0006: Amazon's front end told when a request is being heard (its listening mode), so its cancellers do not fade the talker out. 0007: only the word's own keyword wakes, so "Alexa, stop" is one wake |
 | `device/` | `hostwatch.sh`, its config example and the hassmic hook that starts it |
 | `tools/ntt_probe.c` | Research tool: Amazon's natural turn taking outside Alexa |
 | `tools/pryon_stream.c` | Research tool: Amazon's wake word engine on a live stream (stdin in, one line per result out), with the decoder made again after a burst; `-p name=value` sets client properties, `-v` shows the threshold in use |
-| `docs/` | [install](docs/install.md), [architecture](docs/architecture.md), [gotchas](docs/gotchas.md), [updating](docs/updating.md), [rollback](docs/rollback.md), [turn taking](docs/turn-taking.md), [other Echos](docs/other-echos.md), [technolexa or TECHO5 Linux](docs/comparison.md) |
+| `docs/` | [install](docs/install.md), [architecture](docs/architecture.md), [gotchas](docs/gotchas.md), [updating](docs/updating.md), [rollback](docs/rollback.md), [turn taking](docs/turn-taking.md), [other Echos](docs/other-echos.md), [technolexa or TECHO5 Linux](docs/comparison.md), [testing](docs/testing.md) |
 
 ## Quick start
 

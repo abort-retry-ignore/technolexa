@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: technolexa <build@localhost>
-Date: Tue, 01 Dec 2026 00:02:34 +0000
-Subject: [PATCH 1/3] Amazon's own wake words on Fire OS: a Pryon backend for
+Date: Thu, 3 Dec 2026 15:55:09 +1300
+Subject: [PATCH 1/7] Amazon's own wake words on Fire OS: a Pryon backend for
  the firmware's model sets
 
 TECHO5 Panel on an Echo still running Fire OS (Echo Show 5, checkers, API 25)
@@ -36,7 +36,7 @@ recovered by echo-dot-assist (MIT, src/include/pryon_api.h).
  create mode 100644 echod/internal/lib/wake/firmware_pryon.go
 
 diff --git a/echod/internal/feature/detect/backends.go b/echod/internal/feature/detect/backends.go
-index ca0710c..e4b6e40 100644
+index ca0710c5..e4b6e40c 100644
 --- a/echod/internal/feature/detect/backends.go
 +++ b/echod/internal/feature/detect/backends.go
 @@ -41,6 +41,9 @@ type backend interface {
@@ -51,7 +51,7 @@ index ca0710c..e4b6e40 100644
  		if err != nil {
 diff --git a/echod/internal/feature/detect/pryon_android.go b/echod/internal/feature/detect/pryon_android.go
 new file mode 100644
-index 0000000..59e802c
+index 00000000..59e802cb
 --- /dev/null
 +++ b/echod/internal/feature/detect/pryon_android.go
 @@ -0,0 +1,291 @@
@@ -348,7 +348,7 @@ index 0000000..59e802c
 +}
 diff --git a/echod/internal/feature/detect/pryon_other.go b/echod/internal/feature/detect/pryon_other.go
 new file mode 100644
-index 0000000..f68eb8c
+index 00000000..f68eb8c2
 --- /dev/null
 +++ b/echod/internal/feature/detect/pryon_other.go
 @@ -0,0 +1,11 @@
@@ -364,7 +364,7 @@ index 0000000..f68eb8c
 +	return nil, errors.New("wake: Amazon's engine is not part of this build")
 +}
 diff --git a/echod/internal/lib/wake/cache.go b/echod/internal/lib/wake/cache.go
-index b1e8e46..0597ce3 100644
+index b1e8e468..0597ce37 100644
 --- a/echod/internal/lib/wake/cache.go
 +++ b/echod/internal/lib/wake/cache.go
 @@ -22,7 +22,7 @@ func Cached(dir string, inUse []string) ([]Model, int64) {
@@ -378,7 +378,7 @@ index b1e8e46..0597ce3 100644
  		stale = append(stale, m)
 diff --git a/echod/internal/lib/wake/firmware.go b/echod/internal/lib/wake/firmware.go
 new file mode 100644
-index 0000000..8acbb1c
+index 00000000..8acbb1cd
 --- /dev/null
 +++ b/echod/internal/lib/wake/firmware.go
 @@ -0,0 +1,52 @@
@@ -436,7 +436,7 @@ index 0000000..8acbb1c
 +}
 diff --git a/echod/internal/lib/wake/firmware_none.go b/echod/internal/lib/wake/firmware_none.go
 new file mode 100644
-index 0000000..102d07e
+index 00000000..102d07e2
 --- /dev/null
 +++ b/echod/internal/lib/wake/firmware_none.go
 @@ -0,0 +1,6 @@
@@ -448,7 +448,7 @@ index 0000000..102d07e
 +const firmwareEngine = false
 diff --git a/echod/internal/lib/wake/firmware_pryon.go b/echod/internal/lib/wake/firmware_pryon.go
 new file mode 100644
-index 0000000..2598d10
+index 00000000..2598d10b
 --- /dev/null
 +++ b/echod/internal/lib/wake/firmware_pryon.go
 @@ -0,0 +1,6 @@
@@ -459,10 +459,10 @@ index 0000000..2598d10
 +// firmwareEngine: an ARMv7 Android build has the Pryon backend (feature/detect/pryon_android.go).
 +const firmwareEngine = true
 diff --git a/echod/internal/lib/wake/models.go b/echod/internal/lib/wake/models.go
-index 27145d7..4310863 100644
+index 90f977a8..64e28994 100644
 --- a/echod/internal/lib/wake/models.go
 +++ b/echod/internal/lib/wake/models.go
-@@ -33,6 +33,9 @@ type Kind string
+@@ -35,6 +35,9 @@ type Kind string
  const (
  	KindOpenWakeWord  Kind = "openwakeword"
  	KindMicroWakeWord Kind = "microwakeword"
@@ -472,10 +472,10 @@ index 27145d7..4310863 100644
  )
  
  type Model struct {
-@@ -61,6 +64,10 @@ type Model struct {
- 	// FromHomeAssistant is whether it came from Home Assistant's custom_wake_words (Adopt), which is
- 	// nearly always somebody's own trained model and so runs on the exact front end, like an upload.
- 	FromHomeAssistant bool
+@@ -67,6 +70,10 @@ type Model struct {
+ 	// Retired is whether this file is an earlier image's word that is no longer offered for new choices
+ 	// (image.go): kept only while the device already has it chosen.
+ 	Retired bool
 +
 +	// Firmware is whether it is one of the device firmware's own (firmware.go): never cache, never
 +	// deleted, and Path is the firmware's model set, outside the model directory.
@@ -483,7 +483,7 @@ index 27145d7..4310863 100644
  }
  
  // manifest is the JSON that ships beside a model, as Home Assistant serves it from
-@@ -95,7 +102,7 @@ type manifest struct {
+@@ -101,7 +108,7 @@ type manifest struct {
  func Installed(dir string) ([]Model, error) {
  	entries, err := os.ReadDir(dir)
  	if os.IsNotExist(err) {
@@ -492,7 +492,7 @@ index 27145d7..4310863 100644
  	}
  	if err != nil {
  		return nil, err
-@@ -110,7 +117,7 @@ func Installed(dir string) ([]Model, error) {
+@@ -116,7 +123,7 @@ func Installed(dir string) ([]Model, error) {
  		id := strings.TrimSuffix(e.Name(), ".tflite")
  		out = append(out, load(dir, id))
  	}
@@ -500,4 +500,4 @@ index 27145d7..4310863 100644
 +	return append(out, Firmware()...), nil
  }
  
- // kindOf asks the model which engine runs it. An openWakeWord classifier takes a window of
+ // kindAndHash asks the model which engine runs it, and hashes its bytes in the same read. An
