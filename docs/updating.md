@@ -13,6 +13,16 @@ Before installing, run the checks in [testing.md](testing.md). Afterwards, check
 
 **Rolling back:** keep the previous `upstream.json` and patch set. Android may refuse to install an older version code over a newer one, so a rollback is a rebuild of the previous set: it gets a newer version code and installs with `pm install -r` like any update. Settings and the Home Assistant pairing stay.
 
+### Example: techo5 v1.6.61 to v1.6.64, techo5-panel v0.1.470628 to v0.1.486563 (December 2026)
+
+The Panel release names the techo5 commit its daemon was built from (`panel-v0.1.486563` = v1.6.64's 13f0d6a5), so the two pins move together. `git rebase --onto <v1.6.64 commit> <v1.6.61 commit> fireos` ran without a conflict, but three places sit next to upstream changes and were checked by hand:
+
+- Patch 0008 makes the exact front end the Panel's default. Upstream's new per-model tag (a model naming its front end in its own file runs there) overrides that per model, as upstream intends.
+- Patch 0010's "Alexa, stop" pauses music through upstream's own `PauseAudible`, which already pauses Music Assistant over Sendspin; upstream's new "stop also stops Music Assistant" (#868) is the Direct assistant's tool and the hand Stop.
+- Upstream's faster ring hush for a spoken "stop" (#852) sits beside 0010's stop route.
+
+One behaviour change needed a new patch: replies are now fetched from Home Assistant's url (#858), which ours could not reach from the Echo (0012, [architecture.md](architecture.md)). The Panel took our Android 7.1 patches, so only the `ABIS` change is left on that side. Go 1.27.3 and NDK r28c did not change. Then `go test -tags panel ./...` and `build.sh`.
+
 ### Example: techo5 v1.6.57 to v1.6.61 (December 2026)
 
 `git rebase --onto <v1.6.61 commit> <v1.6.57 commit> fireos` stopped twice, both times where upstream had added something next to ours:

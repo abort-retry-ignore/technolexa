@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: technolexa <build@localhost>
 Date: Thu, 3 Dec 2026 15:55:10 +1300
-Subject: [PATCH 06/11] Amazon's front end: told when a request is being heard
+Subject: [PATCH 06/12] Amazon's front end: told when a request is being heard
  (listening mode)
 
 On an Echo running Fire OS the Panel records Amazon's processed stream
@@ -34,7 +34,7 @@ is absent (any other Android) nothing is sent; other builds do nothing.
  create mode 100644 echod/internal/lib/asplisten/asplisten_test.go
 
 diff --git a/echod/internal/feature/voice/conversation.go b/echod/internal/feature/voice/conversation.go
-index 558f969c..e5848726 100644
+index 71e5a383..df2737f4 100644
 --- a/echod/internal/feature/voice/conversation.go
 +++ b/echod/internal/feature/voice/conversation.go
 @@ -26,6 +26,7 @@ import (
@@ -45,7 +45,7 @@ index 558f969c..e5848726 100644
  	"github.com/HuskerMinion/techo5/echod/internal/lib/endpoint"
  	"github.com/HuskerMinion/techo5/echod/internal/lib/safe"
  	"github.com/HuskerMinion/techo5/echod/internal/lib/triggers"
-@@ -1968,10 +1969,14 @@ func (c *conversation) startAudio(slot int, followUp, continued bool, history, a
+@@ -1979,10 +1980,14 @@ func (c *conversation) startAudio(slot int, followUp, continued bool, history, a
  	// A call up meanwhile holds the far end back from the room for as long as this listens (phone's
  	// playFarEnd), so the caller does not speak into the turn.
  	listened := phone.Get().TurnListening()

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: technolexa <build@localhost>
 Date: Fri, 4 Dec 2026 10:08:30 +1300
-Subject: [PATCH 10/11] "Alexa, stop" stops what sounds at once (Amazon's
+Subject: [PATCH 10/12] "Alexa, stop" stops what sounds at once (Amazon's
  engine)
 
 The en-US ALEXA model set spots STOP for a moment after its own word.
@@ -39,10 +39,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 echod/internal/feature/voice/stopafterwake_test.go
 
 diff --git a/echod/internal/feature/detect/detect.go b/echod/internal/feature/detect/detect.go
-index 3c35aa57..0f4d9dad 100644
+index 7682d6c7..25822ab8 100644
 --- a/echod/internal/feature/detect/detect.go
 +++ b/echod/internal/feature/detect/detect.go
-@@ -305,6 +305,16 @@ func newDetect() *Detect {
+@@ -312,6 +312,16 @@ func newDetect() *Detect {
  		}
  	}
  

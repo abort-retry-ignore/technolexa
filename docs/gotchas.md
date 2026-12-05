@@ -20,9 +20,10 @@ Each of these happened once. Don't repeat them.
 
 ## Android and Fire OS
 
-- **The Panel needed API 26.** Only five calls were unguarded (four `startForegroundService`, one notification channel), plus `Files.readAllBytes`. `USAGE_ASSISTANT` falls back to "unknown" usage on API 25, so replies play on the music stream (harmless). The self-updater must be off (`PANEL_UPDATE_URL=none`): it would fetch the official API-26 APK, signed by someone else.
-- **Fire OS 6 needs a direct-boot-aware Home** to finish booting, which patch `techo5-panel/0002` provides. Before removing the Panel, set another direct-boot-aware Home first.
+- **The Panel needed API 26** (fixed upstream since techo5-panel v0.1.486136, from our patches). Only five calls were unguarded (four `startForegroundService`, one notification channel), plus `Files.readAllBytes`. `USAGE_ASSISTANT` falls back to "unknown" usage on API 25, so replies play on the music stream (harmless). The self-updater must be off (`PANEL_UPDATE_URL=none`): it would fetch the official API-26 APK, signed by someone else.
+- **Fire OS 6 needs a direct-boot-aware Home** to finish booting, which the Panel is since v0.1.486136 (it was our patch `techo5-panel/0002`). Before removing the Panel, set another direct-boot-aware Home first.
 - **A second Home app stole the screen.** During `pm install -r`, Android briefly started another Home app that binds `@techo5.screen`, and TECHO5's screen and touch failed. Fix: disable other Home apps.
+- **Replies need Home Assistant's url (TECHO5 v1.6.64 and later).** Every reply is fetched from the url Home Assistant gives for it, built on its internal url. If the Echo cannot reach that host (a tailnet-only Home Assistant, a certificate the Echo refuses), TECHO5 loses the first reply after each start and then asks for the 16 kHz stream until it restarts (log: `the reply could not be fetched from Home Assistant`). Patch `techo5/0012` fetches it through the address set up in TECHO5 instead (log: `Home Assistant's media fetched through this device's own address to it`).
 - **Gestures:** swiping down from mid-screen is TECHO5's volume-down; settings open with a swipe from the very top edge.
 - **toybox `date -u -D … -d` ignores `-u` while parsing.** It read a GMT header in local time, 12 h off. Parse with `TZ=UTC` and check the result formats back to the same string.
 - **`pkill -f hostwatch` (or `-f` on any name) over SSH/adb kills your own shell.** Use the pid file or `pkill -x`.

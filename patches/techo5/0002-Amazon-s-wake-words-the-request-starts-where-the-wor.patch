@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: technolexa <build@localhost>
 Date: Thu, 3 Dec 2026 15:55:09 +1300
-Subject: [PATCH 02/11] Amazon's wake words: the request starts where the word
+Subject: [PATCH 02/12] Amazon's wake words: the request starts where the word
  ends, by echo-dot-assist's aligner
 
 Amazon's engine reports a word ~150 ms after the point it was sure of, and
@@ -416,10 +416,10 @@ index 00000000..772aae6f
 +	return at, ok && time.Since(at) < 3*time.Second
 +}
 diff --git a/echod/internal/feature/voice/conversation.go b/echod/internal/feature/voice/conversation.go
-index 00f7d4d7..558f969c 100644
+index 144d541f..71e5a383 100644
 --- a/echod/internal/feature/voice/conversation.go
 +++ b/echod/internal/feature/voice/conversation.go
-@@ -1383,6 +1383,13 @@ func (c *conversation) start(n nextTurn) (started bool) {
+@@ -1386,6 +1386,13 @@ func (c *conversation) start(n nextTurn) (started bool) {
  	if !n.chimed.IsZero() {
  		history = sinceChime(history, max(c.now().Sub(n.chimed), 0))
  	}

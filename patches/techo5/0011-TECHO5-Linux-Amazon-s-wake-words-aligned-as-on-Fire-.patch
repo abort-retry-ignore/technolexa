@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: technolexa <build@localhost>
 Date: Fri, 4 Dec 2026 11:48:32 +1300
-Subject: [PATCH 11/11] TECHO5 Linux: Amazon's wake words aligned as on Fire
+Subject: [PATCH 11/12] TECHO5 Linux: Amazon's wake words aligned as on Fire
  OS, by the helper
 
 On Fire OS the request after an accepted word starts where echo-dot-assist's

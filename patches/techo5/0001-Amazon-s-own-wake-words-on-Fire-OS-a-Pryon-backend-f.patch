@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: technolexa <build@localhost>
 Date: Thu, 3 Dec 2026 15:55:09 +1300
-Subject: [PATCH 01/11] Amazon's own wake words on Fire OS: a Pryon backend for
+Subject: [PATCH 01/12] Amazon's own wake words on Fire OS: a Pryon backend for
  the firmware's model sets
 
 TECHO5 Panel on an Echo still running Fire OS (Echo Show 5, checkers, API 25)
@@ -36,10 +36,10 @@ recovered by echo-dot-assist (MIT, src/include/pryon_api.h).
  create mode 100644 echod/internal/lib/wake/firmware_pryon.go
 
 diff --git a/echod/internal/feature/detect/backends.go b/echod/internal/feature/detect/backends.go
-index ca0710c5..e4b6e40c 100644
+index a1290b8f..5f4cd1f5 100644
 --- a/echod/internal/feature/detect/backends.go
 +++ b/echod/internal/feature/detect/backends.go
-@@ -41,6 +41,9 @@ type backend interface {
+@@ -43,6 +43,9 @@ type backend interface {
  
  // newBackend builds the engine for one of them.
  func newBackend(k wake.Kind) (backend, error) {

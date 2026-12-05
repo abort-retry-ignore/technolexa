@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: technolexa <build@localhost>
+Date: Sat, 5 Dec 2026 16:48:41 +1300
+Subject: [PATCH] Build: ABIS from the environment, x86_64 for an emulator
+
+Upstream's Android 7.1 support (#14) keeps the two release ABIs fixed.
+ABIS from the environment builds others: x86_64 for the API-25 emulator
+check, or only the one a device needs.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ tools/build-apk.sh | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/tools/build-apk.sh b/tools/build-apk.sh
+index 2e34f61..6826188 100644
+--- a/tools/build-apk.sh
++++ b/tools/build-apk.sh
+@@ -37,7 +37,8 @@ set -eu
+ # Where a release build updates from: the latest release's downloads (version.json and the APK).
+ PUBLIC_UPDATE_URL=https://github.com/HuskerMinion/techo5-panel/releases/latest/download
+ # Both ABIs: arm64 for 64-bit tablets, armv7 for the 32-bit ones (Fire OS) and Androids before 64-bit.
+-ABIS="arm64-v8a armeabi-v7a"
++# ABIS from the environment builds others: x86_64 for an emulator, or only the one a device needs.
++ABIS=${ABIS:-"arm64-v8a armeabi-v7a"}
+ # The app's minSdkVersion: Android 7.1 (Fire OS 6 on the Echo Show 5). Before Android 8.0 the service
+ # starts as a plain service and its notification has no channel (Compat.java).
+ # The NDK compiler is picked for the same API level, and d8 builds for it.
+@@ -207,6 +208,7 @@ else
+ 		case "$abi" in
+ 		arm64-v8a) goarch=arm64 goarm="" triple=aarch64-linux-android ;;
+ 		armeabi-v7a) goarch=arm goarm=7 triple=armv7a-linux-androideabi ;;
++		x86_64) goarch=amd64 goarm="" triple=x86_64-linux-android ;;
+ 		*) die "unknown ABI $abi" ;;
+ 		esac
+ 		cc=$(ls "$ndk"/toolchains/llvm/prebuilt/*/bin/$triple$API-clang* 2>/dev/null | head -1)

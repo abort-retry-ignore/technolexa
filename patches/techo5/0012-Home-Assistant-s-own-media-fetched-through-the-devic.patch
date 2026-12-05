@@ -1,0 +1,196 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: technolexa <build@localhost>
+Date: Sat, 5 Dec 2026 16:48:23 +1300
+Subject: [PATCH 12/12] Home Assistant's own media fetched through the device's
+ address to it
+
+Since #858 a reply is fetched from the url Home Assistant gives for it,
+and Home Assistant builds that url on its internal url. On the Panel on
+Fire OS, Home Assistant is reached through the device's own tailnet node
+at a local address, while the internal url names a tailnet host the
+Android side has no route to: every reply failed, cost one silent turn
+after each start and fell back to the 16 kHz stream.
+
+A url of media Home Assistant serves itself (its TTS proxy, the ESPHome
+integration's ffmpeg proxy, a path it signed with authSig) is now fetched
+from the address this device reaches Home Assistant at (the
+home_assistant action's), path and query kept: the reply fetch, the
+announcement fetch, a stream and the camera sound. Any other url, one
+already on that address, a device with no address given and a url handed
+to another player are left as they were. Logged once when it applies.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ echod/internal/feature/media/fetch.go      |  2 +-
+ echod/internal/feature/media/fetchvoice.go |  2 +-
+ echod/internal/feature/media/overlay.go    |  2 +-
+ echod/internal/feature/media/ownha.go      | 68 ++++++++++++++++++++++
+ echod/internal/feature/media/ownha_test.go | 31 ++++++++++
+ echod/internal/feature/media/stream.go     |  2 +-
+ 6 files changed, 103 insertions(+), 4 deletions(-)
+ create mode 100644 echod/internal/feature/media/ownha.go
+ create mode 100644 echod/internal/feature/media/ownha_test.go
+
+diff --git a/echod/internal/feature/media/fetch.go b/echod/internal/feature/media/fetch.go
+index 9ad1a434..5bbe56bb 100644
+--- a/echod/internal/feature/media/fetch.go
++++ b/echod/internal/feature/media/fetch.go
+@@ -67,7 +67,7 @@ const mostAudio = 2 * 60 * speaker.Rate * speaker.Channels * 2
+ // reports (SpeechRate). The request carries the context, so silencing a sound abandons the download
+ // rather than leaving it to arrive and be thrown away.
+ func Fetch(ctx context.Context, url string) ([]int16, int, error) {
+-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
++	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ownHA(url), nil)
+ 	if err != nil {
+ 		return nil, 0, err
+ 	}
+diff --git a/echod/internal/feature/media/fetchvoice.go b/echod/internal/feature/media/fetchvoice.go
+index d9aa3ffb..48ad9356 100644
+--- a/echod/internal/feature/media/fetchvoice.go
++++ b/echod/internal/feature/media/fetchvoice.go
+@@ -49,7 +49,7 @@ func FetchVoice(ctx context.Context, url string, each func(pcm []byte, rate int)
+ func fetchVoice(ctx context.Context, url string, stall time.Duration, each func([]byte, int)) error {
+ 	ctx, cancel := context.WithCancelCause(ctx)
+ 	defer cancel(nil)
+-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
++	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ownHA(url), nil)
+ 	if err != nil {
+ 		return err
+ 	}
+diff --git a/echod/internal/feature/media/overlay.go b/echod/internal/feature/media/overlay.go
+index 1c56e78b..74f01aef 100644
+--- a/echod/internal/feature/media/overlay.go
++++ b/echod/internal/feature/media/overlay.go
+@@ -477,7 +477,7 @@ func readOverOnce(stop context.Context, url string, spk *speaker.Player, muted f
+ 	fetch, giveUp := context.WithCancel(stop)
+ 	defer giveUp()
+ 
+-	req, err := http.NewRequestWithContext(fetch, http.MethodGet, url, nil)
++	req, err := http.NewRequestWithContext(fetch, http.MethodGet, ownHA(url), nil)
+ 	if err != nil {
+ 		return err
+ 	}
+diff --git a/echod/internal/feature/media/ownha.go b/echod/internal/feature/media/ownha.go
+new file mode 100644
+index 00000000..ca77fc8c
+--- /dev/null
++++ b/echod/internal/feature/media/ownha.go
+@@ -0,0 +1,68 @@
++package media
++
++import (
++	"log/slog"
++	neturl "net/url"
++	"strings"
++	"sync"
++
++	"github.com/HuskerMinion/techo5/echod/internal/lib/hass"
++)
++
++// Home Assistant builds the url of media it serves itself (a reply or an announcement from its TTS
++// proxy, a stream its ESPHome integration converts, a signed path) on its own idea of where it is: its
++// internal url. That address need not be one this device can reach. On the Panel on Fire OS, Home
++// Assistant is reached through the device's own tailnet node at a local address (127.0.0.1), while its
++// internal url names a tailnet host the Android side has no route to; since replies are fetched from
++// their url (#858) every such reply failed, cost one silent turn and fell back to the 16 kHz stream.
++//
++// ownHA gives such a url the address this device itself reaches Home Assistant at (the home_assistant
++// action's, hass Address), keeping its path and query: Home Assistant answers the same request
++// wherever it arrives, and these paths carry their own authorization (a proxy id, authSig). Any other
++// url is left as it is, and so is one already on that address or on a device with no address given.
++// Only for what this device fetches itself: a url handed to another player keeps Home Assistant's own.
++func ownHA(raw string) string {
++	own := haAddress()
++	if own == "" || !servedByHA(raw) {
++		return raw
++	}
++	u, err := neturl.Parse(raw)
++	if err != nil || u.Host == "" {
++		return raw
++	}
++	o, err := neturl.Parse(own)
++	if err != nil || o.Host == "" || (u.Scheme == o.Scheme && u.Host == o.Host) {
++		return raw
++	}
++	ownOnce.Do(func() {
++		slog.Info("Home Assistant's media fetched through this device's own address to it",
++			"given", u.Scheme+"://"+u.Host, "fetched_from", o.Scheme+"://"+o.Host)
++	})
++	u.Scheme, u.Host = o.Scheme, o.Host
++	return u.String()
++}
++
++// haAddress is where this device reaches Home Assistant ("http://host:port", empty when none was
++// given); a test has its own.
++var haAddress = func() string { return hass.Get().Address() }
++
++// ownOnce says once that urls are being moved, so a device can be checked from its log.
++var ownOnce sync.Once
++
++// haPaths are the paths Home Assistant serves media of its own at.
++var haPaths = []string{"/api/tts_proxy/", "/api/esphome/ffmpeg_proxy/"}
++
++// servedByHA is whether raw is media Home Assistant serves itself: one of haPaths, or a path it signed
++// (authSig), which is valid only on the instance that signed it.
++func servedByHA(raw string) bool {
++	u, err := neturl.Parse(raw)
++	if err != nil {
++		return false
++	}
++	for _, p := range haPaths {
++		if strings.HasPrefix(u.Path, p) {
++			return true
++		}
++	}
++	return u.Query().Get("authSig") != ""
++}
+diff --git a/echod/internal/feature/media/ownha_test.go b/echod/internal/feature/media/ownha_test.go
+new file mode 100644
+index 00000000..30d1daf8
+--- /dev/null
++++ b/echod/internal/feature/media/ownha_test.go
+@@ -0,0 +1,31 @@
++package media
++
++import "testing"
++
++// A reply, an announcement or a converted stream from Home Assistant is fetched from the address this
++// device reaches it at; anything else, and everything on a device with no address, keeps its url.
++func TestOwnHA(t *testing.T) {
++	was := haAddress
++	t.Cleanup(func() { haAddress = was })
++
++	for _, c := range []struct{ own, in, want string }{
++		{"http://127.0.0.1:18123", "https://ha.example.ts.net/api/tts_proxy/abc123.flac",
++			"http://127.0.0.1:18123/api/tts_proxy/abc123.flac"},
++		{"http://127.0.0.1:18123", "https://ha.example.ts.net/api/esphome/ffmpeg_proxy/dev1/xyz.flac",
++			"http://127.0.0.1:18123/api/esphome/ffmpeg_proxy/dev1/xyz.flac"},
++		{"http://127.0.0.1:18123", "https://ha.example.ts.net/media/local/door.mp3?authSig=eyJ0",
++			"http://127.0.0.1:18123/media/local/door.mp3?authSig=eyJ0"},
++		// Already there, not Home Assistant's, or no address given: as it was.
++		{"http://127.0.0.1:18123", "http://127.0.0.1:18123/api/tts_proxy/abc.flac", "http://127.0.0.1:18123/api/tts_proxy/abc.flac"},
++		{"http://127.0.0.1:18123", "https://radio.example.com/stream.mp3", "https://radio.example.com/stream.mp3"},
++		{"http://127.0.0.1:18123", "https://radio.example.com/media/live.mp3", "https://radio.example.com/media/live.mp3"},
++		{"", "https://ha.example.ts.net/api/tts_proxy/abc.flac", "https://ha.example.ts.net/api/tts_proxy/abc.flac"},
++		{"http://127.0.0.1:18123", "/api/tts_proxy/abc.flac", "/api/tts_proxy/abc.flac"},
++	} {
++		own := c.own
++		haAddress = func() string { return own }
++		if got := ownHA(c.in); got != c.want {
++			t.Errorf("own %q: ownHA(%q) = %q, want %q", c.own, c.in, got, c.want)
++		}
++	}
++}
+diff --git a/echod/internal/feature/media/stream.go b/echod/internal/feature/media/stream.go
+index 185b7181..b5903eea 100644
+--- a/echod/internal/feature/media/stream.go
++++ b/echod/internal/feature/media/stream.go
+@@ -787,7 +787,7 @@ func (m *Stream) run(ctx context.Context, t *track, url string) error {
+ 		return stall
+ 	}
+ 
+-	req, err := http.NewRequestWithContext(fetch, http.MethodGet, url, nil)
++	req, err := http.NewRequestWithContext(fetch, http.MethodGet, ownHA(url), nil)
+ 	if err != nil {
+ 		return err
+ 	}
