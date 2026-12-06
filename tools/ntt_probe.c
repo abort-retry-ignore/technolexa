@@ -18,7 +18,8 @@
  *   - PryonDecoder_PushNttEvent is only used for camera ("CV") JSON events (VISUAL_ATTENTION).
  * An accept's metadata (@24/@20) is "JSON_GZ\0<len>\0" + gzip JSON: kwName "_WAKEWORDFREE_", kwSample*Index, nttMode,
  * fusion_equation (each rule accepted/rejected), speaker id against Alexa's TTS voice ("stephanie"), deviceMetrics.
- * The library reads Amazon's front-end metadata from the samples' low bits (AfeMetadataCollector): keep them intact.
+ * The library reads Amazon's front-end metadata from the samples' low bits (AfeMetadataCollector): keep them intact
+ * for turn taking (wake word decisions did not depend on them, 2026-12-06; turn taking was not tested so).
  * The end-of-speech callback never fired on 4 s clips + silence. The rest of both structs is printed raw.
  *
  * Usage: ntt_probe [-m manifest] [-M mode] [-x speed] [-s ms] [-p name=value]... file.{wav,raw}...

@@ -9,3 +9,5 @@
 *.raw
 hostwatch.conf
 out/
+tools/replay/build/
+__pycache__/

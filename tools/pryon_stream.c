@@ -26,8 +26,8 @@
  * accept threshold drops while one it names equals 1 (en-US ALEXA: AudioPlayerState, audio_playback, AlarmState).
  *
  * Run where the firmware's /system is: on an Echo, or in a bionic sandbox (bubblewrap + qemu-arm on a PC).
- * Keep the samples' low bits: after Amazon's front end they carry its
- * metadata, which the library reads. Nothing of Amazon's is in this file. Build (NDK r28c):
+ * After Amazon's front end the samples' low bits carry its metadata, which the library reads; its wake word
+ * decisions did not change with them cleared or randomised (2026-12-06, tools/replay/README.md). Nothing of Amazon's is in this file. Build (NDK r28c):
  *   armv7a-linux-androideabi21-clang -O2 -fPIE -pie -o pryon_stream pryon_stream.c -ldl
  * with the aligner (-a), from a TECHO5 tree with this kit's patches (W=<techo5>/echod/internal/lib/wakealign):
  *   armv7a-linux-androideabi21-clang -O2 -fPIE -pie -DWAKEALIGN -I$W -o pryon_stream pryon_stream.c \

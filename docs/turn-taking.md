@@ -20,7 +20,8 @@ Amazon's wake word library has a second detector, **natural turn taking (NTT)**.
   | @40 | i32 active mode |
 
 - **Metadata** is `JSON_GZ\0<decimal length>\0` followed by gzip JSON. The size field can be smaller than the header's length, so copy by the header. The JSON holds: `kwName` `_WAKEWORDFREE_`, sample indices, `nttMode`, `fusion_equation` (each rule accepted or rejected: `DVAD_SOS`, `DVAD_PB`, `UED_BRANCH1/2`, `WAIT_FOR_SID`, `SCD`, …), a speaker score against Alexa's own voice, and device metrics.
-- The library reads Amazon's front-end metadata from the samples' low bits, so keep the audio unmodified.
+- The library reads Amazon's front-end metadata from the samples' low bits, so keep the audio unmodified. (Its wake word
+  decisions did not depend on those bits when we cleared or randomised them; turn taking was not tested that way.)
 - `tools/ntt_probe.c` runs all of this on WAV files on the device: `ntt_probe -M <mode> file.wav…`.
 
 ## Switching it on (patch 0003)

@@ -47,6 +47,7 @@ Details: [docs/architecture.md](docs/architecture.md).
 | `device/` | `hostwatch.sh`, its config example and the hassmic hook that starts it |
 | `tools/ntt_probe.c` | Research tool: Amazon's natural turn taking outside Alexa |
 | `tools/pryon_stream.c` | Amazon's wake word engine on a live stream (stdin in, one line per result out), with the decoder made again after a burst; `-p name=value` sets client properties, `-c fd` changes them while it runs, `-a model.wa [-s adapt]` aligns each accept of its own word as the Fire OS backend does (build with `-DWAKEALIGN`, see its header), `-v` shows the threshold in use. Also the helper patches 0009 and 0011 run on TECHO5 Linux |
+| `tools/replay/` | Offline harnesses for comparing wake word chains on the same raw recordings, on a PC: TECHO5's built-in microphone path and microWakeWord (both feature front ends) as test binaries, the Echo's factory front end directly or through a FrankenASP helper, and Amazon's engine, under bubblewrap + qemu-arm with the owner's own firmware ([README](tools/replay/README.md)) |
 | `docs/` | [install](docs/install.md), [architecture](docs/architecture.md), [gotchas](docs/gotchas.md), [updating](docs/updating.md), [rollback](docs/rollback.md), [turn taking](docs/turn-taking.md), [other Echos](docs/other-echos.md), [technolexa or TECHO5 Linux](docs/comparison.md), [testing](docs/testing.md) |
 
 ## Quick start

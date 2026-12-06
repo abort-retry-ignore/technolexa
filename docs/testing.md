@@ -39,6 +39,12 @@ Results from December 2026 (Show 5 firmware set under qemu): restart 39–40 acc
 
 `pryon_stream -v -p AlarmState=1 < audio.raw` runs the engine on a stream with a client property set. With `-v` the library logs each accept's `{KWS}` line with the threshold in use. The same quiet "Alexa" on the Show 5's en-US set: `active_threshold=0.92` with nothing set, `0.84` with `AudioPlayerState=1`, `0.65` with `AlarmState=1`. A near miss's line shows the notify threshold (0.25), not the accept one.
 
+## Comparing whole chains on recordings: `tools/replay/`
+
+To compare wake word chains on the same recordings, use [`tools/replay/`](../tools/replay/README.md). It replays a
+TECHO5 raw dump through TECHO5's built-in path and microWakeWord, and through the Echo's factory front end (directly
+or through a FrankenASP helper) and Amazon's engine, all on a PC with the owner's own firmware.
+
 ## 4. On the Echo, without anyone there
 
 After `pm install -r` (see [updating.md](updating.md)), watch `logcat -s techo5`:
