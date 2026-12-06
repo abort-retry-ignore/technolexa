@@ -1,0 +1,58 @@
+# The Echo playing music itself (REF channels + its speaker into the mics), a car idling outside the window, mains
+# hum, a TV as a stereo pair. Put music files in ~/.local/share/technolexa-sounds/music/ and TV audio in .../tv/ first
+# (any format ffmpeg reads; voicelib.py sfx can make sound effects).
+
+[scene]
+name = "music-and-engine"
+seconds = 180
+seed = 5
+
+[device]
+profile = "biscuit"
+position = [2.0, 0.3, 0.8]
+yaw_deg = 90
+
+[room]
+size = [5.0, 4.0, 2.5]
+rt60 = {uniform = [0.4, 0.7]}
+
+[playback]
+signal = {pool = "~/.local/share/technolexa-sounds/music/*", pick = "random"}
+ref_dbfs = {uniform = [-32, -22]}     # a Show 5 at 33 % volume: -26
+start = 0
+loop = true
+
+[[source]]
+id = "engine"
+kind = "noise"
+signal = {generator = "engine", rpm = {uniform = [700, 950]}, cylinders = 4, seconds = 60}
+loop = true
+position = [4.85, {uniform = [0.5, 3.5]}, 1.0]     # at the window
+level = {dbfs = {uniform = [-66, -56]}}
+
+[[source]]
+id = "hum"
+kind = "noise"
+field = "diffuse"
+signal = {generator = "hum", f0 = 50, harmonics = 6, seconds = 20}
+loop = true
+level = {dbfs = -78}
+
+[[source]]
+id = "tv"
+kind = "tv"
+probability = 0.5
+signal = {pool = "~/.local/share/technolexa-sounds/tv/*", pick = "random", channels = 2}
+position = [[4.6, 1.6, 1.0], [4.6, 2.4, 1.0]]
+loop = true
+level = {dbfs = {uniform = [-62, -52]}}
+
+[[source]]
+id = "alexa"
+kind = "wake"
+wake = true
+signal = {index = "~/.local/share/technolexa-voicelib/index.jsonl", where = {kind = ["command", "stop"]}, pick = "random"}
+repeat = {every = 14, jitter = 3, start = 6}
+position = {around = "device", distance = {loguniform = [0.8, 3.5]}, azimuth = {uniform = [-180, 180]}, height = {uniform = [1.0, 1.7]}}
+facing_deg = {choice = [0, 0, 45, 120]}
+level = {at_1m_dbfs = {uniform = [-58, -48]}}      # raised over music

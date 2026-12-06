@@ -1,0 +1,92 @@
+# A kitchen with a Show 5 (2nd gen) on the bench: extractor fan, kettle, other people talking, "Alexa" from anywhere.
+# Synthetic only (no household audio): voices from voicelib.py, noises from scene.py's generators.
+#   python3 -I tools/synth/scene.py describe tools/synth/scenes/kitchen.toml
+#   python3 -I tools/synth/scene.py render tools/synth/scenes/kitchen.toml --variants 4 --preview
+
+[scene]
+name = "kitchen"
+seconds = 300
+chunk_seconds = 60
+seed = 1
+variants = 2
+
+[device]
+profile = "cronos"
+position = [0.35, {uniform = [1.2, 2.4]}, 0.95]
+yaw_deg = {uniform = [-20, 20]}          # facing into the room (+x)
+
+[room]
+size = [{uniform = [3.5, 4.5]}, {uniform = [3.0, 4.0]}, 2.6]
+rt60 = {uniform = [0.35, 0.6]}
+order = 6
+tail = true
+hf_damping = 0.4
+
+# A quiet room as measured on our Show 5: about -71 dBFS, rumble alike on both mics below ~300 Hz, hiss apart above.
+[[source]]
+id = "room"
+kind = "noise"
+field = "diffuse"
+signal = {generator = "noise", color = "brown", band = [20, 600], seconds = 60}
+loop = true
+level = {dbfs = -74}
+
+[[source]]
+id = "hiss"
+kind = "noise"
+field = "uncorrelated"
+signal = {generator = "noise", color = "white", band = [100, 7800], seconds = 60}
+loop = true
+level = {dbfs = -75}
+
+[[source]]
+id = "extractor"
+kind = "appliance"
+probability = 0.6
+signal = {generator = "fan", rpm = {uniform = [1400, 2400]}, blades = {int = [4, 7]}, seconds = 60, envelope = {rate = 0.1, depth_db = 2}}
+loop = true
+position = [{uniform = [2.8, 3.4]}, 0.35, 2.2]
+level = {dbfs = {uniform = [-62, -50]}}
+start = {uniform = [0, 120]}
+
+[[source]]
+id = "kettle"
+kind = "appliance"
+probability = 0.5
+signal = {generator = "kettle", seconds = 110, boil_at = {uniform = [70, 100]}}
+position = [{uniform = [1.5, 3.0]}, 0.3, 0.95]
+level = {dbfs = {uniform = [-58, -48]}}
+start = {uniform = [0, 150]}
+
+# Other people in the room, talking to each other (not to the Echo).
+[[source]]
+id = "chat"
+kind = "speech"
+probability = 0.7
+signal = {index = "~/.local/share/technolexa-voicelib/index.jsonl", where = {kind = "chat", checked = true}, pick = "random"}
+repeat = {every = 7, jitter = 2, start = 3}
+position = {around = "device", distance = {uniform = [1.5, 3.5]}, azimuth = {uniform = [-80, 80]}, height = {uniform = [1.1, 1.7]}}
+facing_deg = {uniform = [60, 180]}
+level = {at_1m_dbfs = {uniform = [-66, -56]}}
+
+# Words that sound like it (should not wake).
+[[source]]
+id = "near"
+kind = "near"
+signal = {index = "~/.local/share/technolexa-voicelib/index.jsonl", where = {kind = "near", checked = true}, pick = "random"}
+repeat = {every = 41, jitter = 5, start = 20}
+position = {around = "device", distance = {loguniform = [0.8, 3.5]}, azimuth = {uniform = [-70, 70]}, height = {uniform = [1.0, 1.7]}}
+facing_deg = {choice = [0, 0, 30, 90]}
+level = {at_1m_dbfs = {uniform = [-64, -54]}}
+
+# The wake word, every ~15 s, from anywhere in front, soft to raised, mostly facing the Echo. at_1m_dbfs: a normal
+# voice is about -61 (scene.py check: our Show 5's recordings of "Alexa" at ~2 m: -55 to -58 dBFS in total at mic 0).
+[[source]]
+id = "alexa"
+kind = "wake"
+wake = true
+signal = {index = "~/.local/share/technolexa-voicelib/index.jsonl", where = {kind = ["wake", "command", "joined", "stop"], checked = true}, pick = "random"}
+repeat = {every = 15, jitter = 3, start = 8}
+position = {around = "device", distance = {loguniform = [0.7, 4.0]}, azimuth = {uniform = [-80, 80]}, height = {uniform = [1.0, 1.75]}}
+facing_deg = {choice = [0, 0, 0, 20, 45, 90, 180]}
+level = {at_1m_dbfs = {uniform = [-68, -52]}}

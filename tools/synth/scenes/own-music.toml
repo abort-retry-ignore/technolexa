@@ -1,0 +1,56 @@
+# An Echo Dot 2 playing music itself while people say "Alexa" over it: the echo-cancellation test
+# (2026-12-06). Variant 0, 1, 2 = the Dot's own music at REF -34, -28, -22 dBFS (quiet, medium, loud). Synthetic only:
+# music from scene.py's generator, voices from voicelib.py, noise generated; the speaker path (leak, REF lead) as
+# measured on our Dot 2 (devices.toml).
+#   python3 -I tools/synth/scene.py render tools/synth/scenes/own-music.toml
+
+[scene]
+name = "own-music"
+seconds = 300
+chunk_seconds = 60
+seed = 11
+variants = 3
+
+[device]
+profile = "biscuit"
+position = [{uniform = [1.5, 2.5]}, 0.3, 0.75]
+yaw_deg = 90
+
+[room]
+size = [{uniform = [4.5, 5.5]}, {uniform = [3.5, 4.5]}, 2.5]
+rt60 = {uniform = [0.4, 0.6]}
+order = 6
+tail = true
+hf_damping = 0.4
+
+[playback]
+signal = {generator = "music", seconds = 300}
+ref_dbfs = {by_variant = [-34, -28, -22]}
+start = 0
+loop = true
+
+[[source]]
+id = "room"
+kind = "noise"
+field = "diffuse"
+signal = {generator = "noise", color = "brown", band = [20, 600], seconds = 60}
+loop = true
+level = {dbfs = -74}
+
+[[source]]
+id = "hiss"
+kind = "noise"
+field = "uncorrelated"
+signal = {generator = "noise", color = "white", band = [100, 7800], seconds = 60}
+loop = true
+level = {dbfs = -75}
+
+[[source]]
+id = "alexa"
+kind = "wake"
+wake = true
+signal = {index = "~/.local/share/technolexa-voicelib/index.jsonl", where = {kind = ["wake", "command", "joined", "stop"], checked = true}, pick = "random"}
+repeat = {every = 13, jitter = 3, start = 6}
+position = {around = "device", distance = {loguniform = [0.7, 3.5]}, azimuth = {uniform = [-180, 180]}, height = {uniform = [1.0, 1.75]}}
+facing_deg = {choice = [0, 0, 0, 20, 45, 90]}
+level = {at_1m_dbfs = {uniform = [-62, -48]}}

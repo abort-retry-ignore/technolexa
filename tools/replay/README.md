@@ -1,6 +1,7 @@
 # Replay tools: an Echo's audio chains on a PC
 
-Offline harnesses for comparing wake word chains on the same recordings, with no device in the loop:
+Offline harnesses for comparing wake word chains on the same recordings, with no device in the loop (synthetic
+recordings to feed them: [`../synth/`](../synth/README.md)):
 
 - TECHO5's built-in microphone path;
 - microWakeWord with either feature front end;
@@ -20,6 +21,7 @@ that root, the unit's calibration (`/proc/idme/miccal.*`) or recordings of peopl
 | `nobinder_shim.c` | LD_PRELOAD for libraries that start binder while they load (biscuit's `libshm.so` aborts without it): hands them `/dev/zero`, answers the version and refuses every transaction |
 | `asp-child.py` | A FrankenASP helper (`asp1-child`) fed TECHO5's External ASP protocol: the ASP1 descriptor, READY, then 320-frame blocks in and 320 samples out. This is what runs the helpers' echo reference (Speaker pipeline) |
 | `pryon-replay.py` | Amazon's wake word engine over WAVs at real time with the firmware's model set, through `../ntt_probe.c`. One JSON line per keyword event |
+| `pryon-native.py` | Amazon's wake word networks without the emulator: converts a model set's int8 layers to float ONNX and scores WAVs in onnxruntime, ~60–80× real time per thread. A screen in front of Pryon, not Pryon: none of its decision logic, watermark veto included. Needs `pip install onnx onnxruntime kaldi-native-fbank numpy`. **The converted models are Amazon's weights: keep them private** |
 | `techo5-harness/` | TECHO5's own code as test binaries for the PC: the built-in microphone path with its echo canceller and leveler (`t5-mic-*.test`), and the microWakeWord detector (`t5-detect.test`) |
 
 ## Setting up
@@ -70,6 +72,8 @@ or more; a wake is a stretch whose peak reaches TECHO5's default threshold (0.85
 - **Replay a session as one stream.** The factory front end adapts as it goes. Starting it afresh for every 60 s
   chunk cost the Echo Dot 2's front end many words: 108 of 230 against 129 as one stream. On the Show 5 it made no
   difference. Concatenate the dumps (`cat rawdump-*.s24`) and cut the output afterwards.
+- **Screen with `pryon-native.py`, judge with Pryon.** Its score separated Pryon's accepts from the rest almost
+  perfectly on our scenes, but a word near the line (or one Pryon vetoes) needs Pryon itself.
 - **Feed Pryon at real time, and only a few streams at once.** Under qemu one stream takes about half a core. Once
   it falls ~7 s behind it drops audio ("Audio backlog size reset" in the log), and even before that, candidates
   vanish. `pryon-replay.py` warns and exits 3 when it sees a reset.

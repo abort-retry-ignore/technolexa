@@ -1,0 +1,47 @@
+# Echo microphone arrays for scene.py (technolexa tools/synth, 2026-12-06).
+#
+# Coordinates in metres in the device's own frame: x to the device's right (seen from in front of it), y out of its
+# front (the screen's side for a Show), z up; origin at the array's centre. Amazon's front-end configs give counts,
+# rates and the calibration path but no coordinates, so the layouts below were MEASURED from raw recordings of ours:
+# arrival-time differences between mics (GCC-PHAT, 300-6000 Hz, 64 ms frames, the loudest 30 %) over ~40 min of each
+# Echo's recordings; the largest consistent difference between two mics is their spacing / speed of sound.
+#
+#   rate, format, channels: as TECHO5's raw dump writes them (/run/techo5/rawdump), what the replay tools read.
+#   speaker: where the Echo's own speaker is (own-playback scenes; a guess, the leak level below is measured).
+#   playback_leak_db: mic level re the REF channel while the Echo plays (measured, see each profile).
+#   floor_dbfs: a quiet living room on mic 0, broadband RMS (a reference for levels, not added automatically).
+
+[cronos]
+name = "Echo Show 5 (2nd gen)"
+rate = 16000
+format = "S24_3LE"
+channels = ["MIC0", "MIC1", "REF0", "REF1"]
+mic_channels = [0, 1]
+ref_channels = [2, 3]
+# 2.0 cm apart: our Show 5's MIC0-MIC1 delays (29386 frames) end sharply at -0.93 samples (density 1303 -> 213 -> 51
+# per 0.125 sample) = 2.0 cm at 343 m/s. Which mic is left and right of the screen is not known.
+mics = [[-0.010, 0.0, 0.0], [0.010, 0.0, 0.0]]
+speaker = [0.0, 0.02, -0.04]
+# Its own music at 33 % volume (two sessions, 2026-12-04): REF0 -26 dBFS, MIC0 -43 dBFS: -17.4 / -15.8 dB.
+playback_leak_db = -16.6
+# A quiet hour (2026-12-02): MIC0 -70.6, MIC1 -70.1 dBFS; MIC0-MIC1 coherence 0.84 at 100 Hz, 0.55 at
+# 300 Hz, 0.04 at 1 kHz: room rumble below ~300 Hz, the mics' own hiss above.
+floor_dbfs = -70.6
+
+[biscuit]
+name = "Echo Dot (2nd gen)"
+rate = 16000
+format = "S24_3LE"
+channels = ["MIC0", "MIC1", "MIC2", "MIC3", "MIC4", "MIC5", "MIC6", "REF0", "REF1"]
+mic_channels = [0, 1, 2, 3, 4, 5, 6]
+ref_channels = [7, 8]
+# A ring of six with MIC6 in the centre: MIC6 is within 2.4-3.9 cm of every other mic, ring neighbours 0-1, 1-2, 2-3,
+# 3-4, 4-5, 5-0 within 3.1-3.9 cm, the others farther (our Dot 2, 18305 frames, 2026-12-02, speech and TV).
+# Radius 3.4 cm (a hexagon's side equals its radius); the direction round the ring and MIC0's angle are not known.
+mics = [[0.0340, 0.0, 0.0], [0.0170, 0.02944, 0.0], [-0.0170, 0.02944, 0.0], [-0.0340, 0.0, 0.0],
+        [-0.0170, -0.02944, 0.0], [0.0170, -0.02944, 0.0], [0.0, 0.0, 0.0]]
+speaker = [0.0, 0.0, -0.03]
+playback_leak_db = -12.0   # our Dot 2 (7 s of its own playback, fitted 2026-12-06): MIC0 -13.6,
+                           # the seven mics -4 .. -16 dB re REF0; REF0 = REF1
+playback_ref_lead_ms = 16  # the same fit: the echo reaches the mics ~16 ms (258 samples) after it shows on REF
+floor_dbfs = -70.0         # not measured on its own: about the Show's
