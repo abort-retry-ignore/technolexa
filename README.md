@@ -14,7 +14,7 @@ The real [TECHO5](https://github.com/HuskerMinion/techo5) Panel running on an Ec
 |---|---|---|
 | Stock Echo | Amazon's (`libasp`: beamforming, echo cancellation) | Amazon's (`libpryon`), then cloud verification |
 | TECHO5 on Linux | TECHO5's own | microWakeWord |
-| [FrankenASP](https://github.com/dmit2k/frankenasp-v3) on TECHO5 Linux | Amazon's, run from the owner's firmware | microWakeWord; Amazon's only with a TECHO5 patch or through Home Assistant ([comparison](docs/comparison.md)) |
+| [FrankenASP](https://github.com/dmit2k/frankenasp-v3) on TECHO5 Linux | Amazon's, run from the owner's firmware | microWakeWord; Amazon's only with TECHO5 patches (`0009` and `0011` here) or through Home Assistant ([comparison](docs/comparison.md)) |
 | echo-dot-assist (hassmic) on Fire OS | Amazon's | Amazon's, on the device |
 | **technolexa** | **Amazon's** (Fire OS's `VOICE_RECOGNITION` source) | **Amazon's**, on the device, inside TECHO5 |
 

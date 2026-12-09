@@ -48,7 +48,7 @@ TECHO5 Linux's own data (its settings, `state.json`, a Tailscale node's state un
 **The other way, which ours ran until 2026-12-04:** TECHO5 Linux with [FrankenASP](https://github.com/dmit2k/frankenasp-v3)'s experimental cronos helper (pre-release `cronos/v3.6-test1`, validated with Fire OS 6574.1 build 8151's files). It brings Amazon's microphone processing:
 - Our recordings: it did not cost TECHO5's microWakeWord wakes. The output is 25–30 dB quieter, but microWakeWord's features normalise level.
 - One tester found far-field wakes worse.
-- Amazon's wake word can run there too, with a TECHO5 patch or with Home Assistant in the middle: [comparison.md](comparison.md) weighs it against technolexa.
+- Amazon's wake word can run there too, with TECHO5 patches (`techo5/0009`, `0011`) or with Home Assistant in the middle: [comparison.md](comparison.md) weighs it against technolexa.
 
 ## Echo Input (`cupcake`), Echo Dot 3 (`donut`), Echo Show 8 (`crown`, `athena`)
 
